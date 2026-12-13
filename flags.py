@@ -97,19 +97,19 @@ def raw(name: str) -> str | None:
     return v.strip().lower() if isinstance(v, str) else None
 
 
+def mode(name: str, value: str | None) -> str:
+    """统一面板和运行时的取值。hybrid 由召回入口单独判断。"""
+    default = DEFAULTS[name]
+    if value is None:
+        return "1" if default else "0"
+    value = value.strip().lower()
+    if name == "RECALL_V2" and value == "hybrid":
+        return value
+    return "1" if value in _TRUE else "0"
+
+
 def on(name: str) -> bool:
-    if name not in DEFAULTS:
-        raise KeyError(f"未登记的开关：{name}")
-    v = os.environ.get(f"ENGRAM_{name}")
-    if v is None:
-        try:
-            from llm import load_env
-            v = load_env().get(f"ENGRAM_{name}")
-        except Exception:                                    # noqa: BLE001
-            v = None
-    if v is None:
-        return DEFAULTS[name]
-    return v.strip().lower() in _TRUE
+    return mode(name, raw(name)) == "1"
 
 
 class FrozenError(RuntimeError):

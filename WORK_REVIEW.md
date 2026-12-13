@@ -9,6 +9,10 @@
 3. value_gate.py 和 tests/test_import_distill.py 包含新加的 assessment 类别。用户对具体对象的评价可按 episodic 类型保留为候选。请检查是否会漏掉有用的评价，或把短期状态误当成长期偏好。
 4. 可以用合成数据检查多行文本、Markdown 强调符号、否定句、转述和身份纠正。请区分模型没选中、程序过滤和检索没命中这三种情况。
 
+## 功能设置
+
+双击「功能设置.cmd」打开分组面板。19 项开关只保存改动。环境变量覆盖的配置只读。请检查 settings_panel.py 和 tests/test_settings_panel.py。
+
 ## 自动召回开关
 
 双击「召回开关.cmd」或运行 python recall_switch.py status。该开关只控制逐条自动召回，详见 integrations/HOOKS.md。

@@ -37,7 +37,7 @@ class ClientTest(unittest.TestCase):
             for p in (ROOT / folder).iterdir():
                 if p.suffix in (".py", ".sql", ".mjs") or p.name == "keys.yaml":
                     shutil.copyfile(p, target / p.name)
-        self.env = {**os.environ, "ENGRAM_HOME": str(self.root), "ENGRAM_ENTITY_TERMS": "星光湖,测试暗号",
+        self.env = {**os.environ, "PYTHONUTF8": "1", "ENGRAM_HOME": str(self.root), "ENGRAM_ENTITY_TERMS": "星光湖,测试暗号",
                     "ENGRAM_DOMAIN_TERMS": "星光湖,测试暗号", "ENGRAM_RECALL_V2": "0",
                     "CC_SESSION_KEY": "", "CLAUDE_WAKE_GATE": "", "CODEX_HOME": str(self.home)}
         self.con = connect(self.root / "engram.db")
@@ -101,7 +101,7 @@ class ClientTest(unittest.TestCase):
         backup = self.home / "baseline"
         shutil.copyfile(db, backup)
         original = subprocess.check_output([sys.executable, str(self.root / "hooks_engram_recall.py")],
-                                           input=json.dumps(self.data), text=True, cwd=self.root,
+                                           input=json.dumps(self.data), encoding="utf-8", cwd=self.root,
                                            env=self.env, timeout=10).removesuffix("\n")
         self.assertIn(SECRET, original)
         self.assertIn("tester·确认", original)

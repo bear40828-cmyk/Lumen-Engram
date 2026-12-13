@@ -25,11 +25,14 @@ def set_enabled(on, root=ROOT):
             pass
 
 
-def panel():
+def panel(parent=None):
     import tkinter as tk
     from tkinter import messagebox
 
-    window = tk.Tk()
+    window = tk.Toplevel(parent) if parent else tk.Tk()
+    if parent:
+        window.transient(parent)
+        window.grab_set()
     window.title("Lumen · 自动召回")
     window.resizable(False, False)
     state = tk.Label(window, font=("Microsoft YaHei UI", 15, "bold"))
@@ -57,7 +60,10 @@ def panel():
     start.pack(side="left", padx=6)
     stop.pack(side="left", padx=6)
     refresh()
-    window.mainloop()
+    if parent:
+        parent.wait_window(window)
+    else:
+        window.mainloop()
 
 
 if __name__ == "__main__":

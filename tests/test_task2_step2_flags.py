@@ -41,6 +41,7 @@ class SoftTalkStaysInRouter(unittest.TestCase):
 class NoMetamemInRecallPath(unittest.TestCase):
     def setUp(self):
         self.con = sqlite3.connect(":memory:")
+        self.addCleanup(self.con.close)
         self.con.row_factory = sqlite3.Row
 
     def test_metamem_not_imported_by_default(self):
