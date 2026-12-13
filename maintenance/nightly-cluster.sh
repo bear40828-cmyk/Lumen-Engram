@@ -19,5 +19,15 @@ cd "$DIR" || exit 0
 {
   echo "=== $(TZ=Asia/Shanghai date '+%F %T') 聚类归纳 ==="
   timeout 300 "$PY" vectors.py build 2>&1 | tail -1          # 先补齐新事实的向量
+  STARTED=$(date -u '+%Y-%m-%dT%H:%M:%S.%NZ')
   timeout 1800 "$PY" maintenance/cluster_summarize.py --apply --max-calls "${ENGRAM_CLUSTER_MAX_CALLS:-20}" 2>&1 | tail -3
+  result=${PIPESTATUS[0]}
+  # Opt-in only. Publish after successful maintenance, while the same ingest lock is held.
+  if [ "$result" -eq 0 ] && [ -n "${ENGRAM_NIGHTLY_MEMORY_SNAPSHOT:-}" ] \
+      && [ -n "${ENGRAM_NIGHTLY_MEMORY_SUBJECT:-}" ] \
+      && "$PY" -c 'import flags,sys; sys.exit(0 if flags.on("CLUSTER_SUMMARY") else 1)'; then
+    "$PY" integrations/nightly_memory.py --db "$DIR/engram.db" \
+      --snapshot "$ENGRAM_NIGHTLY_MEMORY_SNAPSHOT" --subject "$ENGRAM_NIGHTLY_MEMORY_SUBJECT" \
+      publish --since "$STARTED" --apply
+  fi
 } >> "$LOG" 2>&1

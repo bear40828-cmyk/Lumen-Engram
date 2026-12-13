@@ -46,3 +46,8 @@ __pycache__/
 refs-*
 !.env.example
 !persona.env.example
+# Local-only adapter state and generated test overlays
+.lumen-hooks/
+/nightly-context.json
+
+imports/

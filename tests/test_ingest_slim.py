@@ -5,6 +5,7 @@ import datetime as dt
 import json
 import os
 import re
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -137,11 +138,14 @@ class RawOnlyGate(Base):
                                 ensure_ascii=False) + "\n", encoding="utf-8")
         from extract import from_channel
         db = d / "fc.db"
+        writer = connect(db)
+        self.addCleanup(writer.close)
         with mock.patch.dict(os.environ, {**ENV, "ENGRAM_RAW_ONLY": "1"}, clear=True), \
-                mock.patch.object(from_channel, "connect", lambda: connect(db)), \
+                mock.patch.object(from_channel, "connect", return_value=writer), \
                 mock.patch.object(sys, "argv", ["from_channel", str(f)]):
             from_channel.main()
         c = connect(db)
+        self.addCleanup(c.close)
         self.assertGreaterEqual(c.execute("SELECT COUNT(*) FROM evidence").fetchone()[0], 1)
         self.assertEqual(c.execute("SELECT COUNT(*) FROM facts").fetchone()[0], 0)
 
@@ -746,7 +750,7 @@ class SchemaAndScripts(Base):
 
     def test_scripts_syntax_and_old_path_kept(self):
         for s in ("hourly-ingest.sh", "auto-ingest.sh"):
-            self.assertEqual(subprocess.run(["bash", "-n", str(ROOT / s)]).returncode, 0, s)
+            self.assertEqual(subprocess.run([shutil.which("bash") or "bash", "-n", str(ROOT / s)]).returncode, 0, s)
         h = (ROOT / "hourly-ingest.sh").read_text(encoding="utf-8")
         self.assertIn("DISTILL_SLICE", h)
         self.assertIn("from_evidence", h)                 # 旧命令还在

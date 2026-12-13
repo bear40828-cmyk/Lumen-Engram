@@ -131,6 +131,16 @@ def clip(text: str, limit: int = PER_HIT) -> str:
     return head.rstrip() + "……（后文略，未完，别据此下结论；要全文按 id 查）"
 
 
+CODEX_SCOPE = os.getenv("LUMEN_CODEX_SCOPE", "")
+
+
+def record_scope(con, run_id):
+    if CODEX_SCOPE and run_id:
+        with con:
+            con.execute("INSERT INTO codex_recall_scope(run_id, scope) VALUES (?, ?)",
+                        (run_id, CODEX_SCOPE))
+
+
 def recently_injected(con, minutes: int = REINJECT_COOLDOWN_MIN) -> set[str]:
     """窗口期内真的注入过、并且到现在还有效的那些记录。
 
@@ -139,17 +149,25 @@ def recently_injected(con, minutes: int = REINJECT_COOLDOWN_MIN) -> set[str]:
     失效、被取代、我已表态不认的，不算数：那些本来就该重新审视。
     """
     try:
+        join = ""
+        params = []
+        if CODEX_SCOPE:
+            con.execute("CREATE TABLE IF NOT EXISTS codex_recall_scope ("
+                        "run_id INTEGER PRIMARY KEY REFERENCES recall_runs(id) ON DELETE CASCADE,"
+                        "scope TEXT NOT NULL)")
+            join = "JOIN codex_recall_scope s ON s.run_id=r.id AND s.scope=? "
+            params.append(CODEX_SCOPE)
         rows = con.execute(
             """SELECT DISTINCT f.ext_id
                  FROM recall_hits h
                  JOIN recall_runs r ON r.id = h.run_id
                  JOIN facts f ON f.id = h.fact_id
-                WHERE h.selected_for_context = 1
+            """ + join + """ WHERE h.selected_for_context = 1
                   AND r.router_decision = 'recall'
                   AND datetime(r.created_at) >= datetime('now', ?)
                   AND f.status IN ('candidate','confirmed')
                   AND f.valid_to IS NULL""",
-            (f"-{int(minutes)} minutes",))
+            (*params, f"-{int(minutes)} minutes"))
         return {row[0] for row in rows}
     except Exception as e:                                   # noqa: BLE001
         log(f"去重查询失败（按不去重处理）：{e}")
@@ -361,6 +379,12 @@ def _clean_context_text(text: str) -> str:
 
 def recent_dialogue_context(data: dict, current: str) -> list[str]:
     """从本会话 transcript 取当前轮之前最近几条对话；失败就返回空。"""
+    # Other clients supply already-filtered dialogue on stdin. Never turn
+    # that dialogue into evidence or treat it as a transcript path.
+    if os.environ.get("LUMEN_INLINE_HISTORY") == "1":
+        rows = [_clean_context_text(t)[:260] for t in data.get("_dialogue", [])[-12:]
+                if isinstance(t, str) and not SYNTHETIC.search(t)]
+        return _context_tail([row for row in rows if row], current)
     path = data.get("transcript_path")
     if not path or not os.path.isfile(path):
         return []
@@ -381,6 +405,10 @@ def recent_dialogue_context(data: dict, current: str) -> list[str]:
     except Exception:                                         # noqa: BLE001
         return []
 
+    return _context_tail(rows, current)
+
+
+def _context_tail(rows: list[str], current: str) -> list[str]:
     # 某些版本会在 hook 前把当前消息写入 transcript；避免重复。
     if rows and rows[-1].strip() == current.strip():
         rows.pop()
@@ -539,6 +567,9 @@ def record_frontgate_skip(reason: str) -> None:
 
 
 def main() -> int:
+    import recall_switch
+    if not recall_switch.enabled(_ROOT):
+        return 0
     try:
         data = json.loads(sys.stdin.read() or "{}")
     except Exception:
@@ -600,8 +631,10 @@ def main() -> int:
     # 任何记账失败都吞掉——遥测坏了不能把这次对话也带崩。
     def tel(r, decision, reason, selected=None):
         try:
-            log_recall(con, text, r, decision=decision, reason=reason,
-                       selected=selected)
+            rid = log_recall(con, text, r, decision=decision, reason=reason,
+                             selected=selected)
+            if selected:
+                record_scope(con, rid)
         except Exception as e:                               # noqa: BLE001
             log(f"遥测失败：{e}")
 
@@ -717,6 +750,17 @@ def main() -> int:
                         search_text, h.get("content") or ""))
                     and entity_compatible(search_text, h.get("content") or "")] if marks else []
     on_topic = filter_pinned_by_relevance(search_text, on_topic, r.hits, j)
+    # 离线精排：明确追问旧事且只有一条直接匹配的用户记录，仍走后续归属和脱敏检查。
+    if (CODEX_SCOPE and j is None and not on_topic and len(r.hits) == 1
+            and len(marks) == 1 and marks[0] in persona.TOPIC_TERMS
+            and re.search(r"还记得|记不记得|上次|上回|之前|以前", text)):
+        only = r.hits[0]
+        body = only.get("content") or ""
+        if (only.get("subject") == persona.USER and only.get("status") in ("candidate", "confirmed")
+                and not any(only.get(k) for k in ("echo_from", "assistant_say", "self_note", "user_pinned"))
+                and marks[0] in text and marks[0] in body and entity_compatible(search_text, body)):
+            on_topic = [only]
+            how = "明确追问·唯一主题命中"
     if not on_topic:
         if EXPLICIT_RECALL.search(text):
             print(persona.get("ENGRAM_MISS_HINT") or "【记忆库】没勾到。她在说旧事：先自己翻（聊天原始记录、会话存档、engram evidence），翻不到再说想不起来或问她，别猜。")
@@ -881,7 +925,9 @@ def main_v2(data: dict, text: str) -> int:
 
     def tel(r, decision, reason, selected=None):
         try:
-            log_recall(con, clean, r, decision=decision, reason=reason, selected=selected)
+            rid = log_recall(con, clean, r, decision=decision, reason=reason, selected=selected)
+            if selected:
+                record_scope(con, rid)
         except Exception as e:                               # noqa: BLE001
             log(f"遥测失败：{e}")
 

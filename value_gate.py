@@ -29,7 +29,7 @@ import persona
 REJECTS: collections.Counter = collections.Counter()      # 本进程的拒绝计数：原因 → 条数（只计数，不存原文）
 
 # ── 封闭枚举 ─────────────────────────────────────────────────────────────
-USER_CATEGORIES = ("preference", "life_change", "correction", "decision")   # 只能来自她自己的原话
+USER_CATEGORIES = ("preference", "life_change", "correction", "decision", "assessment")   # 只能来自她自己的原话
 AI_CATEGORIES = ("commitment", "self_correction")                          # AI 对她的承诺 / AI 自己纠正自己
 US_CATEGORIES = ("agreement",)                                             # 两人之间的约定（要她的确认）
 CATEGORIES = USER_CATEGORIES + AI_CATEGORIES + US_CATEGORIES
@@ -42,7 +42,7 @@ ROLE_ALLOWED = {
 MAX_PER_SLICE = int(os.environ.get("ENGRAM_MAX_PER_SLICE", 3))   # 评测整段入库时调大；缺省不变
 MAX_PER_SLICE_PRIORITY = int(os.environ.get("ENGRAM_MAX_PER_SLICE_PRIORITY", 5))       # 超过 3 条后，只有「高置信的她的决定/规矩/助手的承诺」还能再进，总共不超过 5 条
 # 提示词输出里没有 type（闸的 PROMPT_GATE 只要 category）；from_evidence.check 需要 type，缺了就按类别补
-TYPE_FOR_CATEGORY = {"preference": "preference", "life_change": "episodic", "correction": "procedural",
+TYPE_FOR_CATEGORY = {"preference": "preference", "life_change": "episodic", "assessment": "episodic", "correction": "procedural",
                      "decision": "procedural", "commitment": "procedural", "self_correction": "procedural",
                      "agreement": "procedural"}
 
@@ -622,15 +622,20 @@ def postcheck(fact: dict, evidence_text: str, *, actor: str | None = None, conte
     else:
         wins = False
     user_durable = subject == persona.USER and not verbatim and bool(_USER_DURABLE.search(content))   # 整句照抄原话的不算：话里碰巧有「不用」「建议」不代表这是条决定
+    # 导入聊天的个人评价只保留原句。条件中的“离线”等词不代表临时状态通知。
+    assessment = (category == "assessment" and subject == actor == persona.USER
+                  and content == f"{persona.N_USER}原话：{quote}" and quote in evidence_text)
     for name, rx in LISTS.items():
         if rx is None or not rx.search(content):
             continue
         if name in SOFT_LISTS and (wins or user_durable):
             continue
+        if name == "post:transient-state" and assessment and re.search(r"(?:在线|离线)(?:时|模式|下)", quote):
+            continue
         return name
     if _BARE_QUOTA.search(content) and not (user_durable or wins):
         return "post:metric"
-    if _THIRD.search(content) and _EVAL.search(content):
+    if not assessment and _THIRD.search(content) and _EVAL.search(content):
         return "post:third-party-eval"
     if subject != "claude" and (_content_retelling(content, body, verbatim)
                                 or (quote and not _OWN_VOICE.search(quote) and _reported_before(evidence_text, quote))):

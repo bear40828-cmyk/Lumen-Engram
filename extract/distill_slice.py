@@ -126,6 +126,13 @@ def init_baseline(con, force: bool = False) -> int:
 
 
 def _render(row) -> dict:
+    if FE.is_import(row["source_locator"]):
+        # 入库时间只供调度使用。发言者标签和链接都不能成为引文。
+        body = FE.import_body(row["content"])
+        actor = row["source_actor"]
+        return {"id": row["id"], "occurred_at": row["occurred_at"],
+                "source_actor": actor, "content": f"{actor}：{body}",
+                "import_body": body, "path": row["source_path"], "line": row["source_locator"]}
     when = _t(row["occurred_at"]) or _t(row["captured_at"])
     cn = beijing(_iso(when))[1] if when else ""
     who = WHO.get(row["source_actor"], row["source_actor"])
@@ -184,6 +191,8 @@ def _context(con, key, before_id):
 
 
 def _prompt_text(ctx: list[dict], chunk: list[dict]) -> str:
+    if chunk and all("import_body" in ev for ev in chunk):
+        return FE.render(chunk)
     head = ""
     if ctx:
         head = "（以下是上文，只给你看背景，**不要从里面抽事，quote 也不能取自这里**）\n" + \
@@ -254,7 +263,7 @@ def _timeline_target(con, ok):
     # 先把必然过不了 stale.check 的挡在模型调用之前（省钱）：新的必须是她的事、而且有她本人说话的证据
     import echo
     import persona
-    if ok.get("subject") != persona.USER:
+    if ok.get("subject") != persona.USER or not ok.get("occurred_at"):
         return None
     ev = [e for e in (ok.get("evidence_id"), ok.get("evidence_id2")) if e]
     if persona.USER not in echo.evidence_actors(con, ev):
@@ -315,7 +324,8 @@ def _write_chunk(con, key, chunk, facts, run_id, kind, c, meta, t0, n_chunks, *,
                 stale.mark(con, target[0]["ext_id"], new_ext, slot=target[1], judged_by="llm")
             con.execute("INSERT INTO fact_origin (fact_id, origin, run_id, session_key, quote, prompt_version,"
                         " created_at) VALUES (?,?,?,?,?,?,?)",
-                        (fid, origin, run_id, key, ok["quote"], PROMPT_VERSION, now()))
+                   (fid, origin, run_id, key, ok["quote"],
+                    "import-quote-v2" if "import_body" in hit else PROMPT_VERSION, now()))
             kept += 1
             if inject:
                 inject(kept)

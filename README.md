@@ -193,6 +193,10 @@ python3 recall.py --auto "上次去海边是哪年的事"
 
 不配置模型接口也能运行：抽取与精排会退回规则与关键词路径。
 
+## Codex 桌面版、CLI 和 DeepSeek Harness
+
+[按项目接入自动召回、交接与夜间快照](integrations/HOOKS.md)。默认不注册、不修改已有客户端。原 Claude Code 入口保持可用。
+
 ## 接入 Claude Code
 
 **MCP 服务**（stdio）：

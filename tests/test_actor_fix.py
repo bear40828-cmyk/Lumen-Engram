@@ -74,6 +74,7 @@ class SpeakerLabels(unittest.TestCase):
             con = connect(Path(d) / "t.db")
             t = collect.collect_file(con, f, full=True)
             rows = {r["source_actor"] for r in con.execute("select source_actor from evidence")}
+            con.close()
         self.assertEqual(rows, {"gpt", "tester"})
         self.assertEqual((t["new"], t["unknown"]), (2, 1))
 
@@ -88,6 +89,7 @@ class SpeakerLabels(unittest.TestCase):
             with mock.patch.object(collect, "harvest", return_value=iter(fake)):
                 t = collect.collect_file(con, f, full=True)
             acts = [r["source_actor"] for r in con.execute("select source_actor from evidence")]
+            con.close()
         self.assertEqual(acts, ["gpt"])
         self.assertEqual((t["relabeled"], t["unknown"], t["new"]), (1, 1, 1))
 
