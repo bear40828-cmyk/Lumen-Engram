@@ -335,16 +335,16 @@ class RecallOrder(unittest.TestCase):
 
 
 class Main(unittest.TestCase):
-    def test_flag_off_does_nothing_and_never_connects(self):
+    def test_missing_model_blocks_apply_without_connecting(self):
         buf = io.StringIO()
         with mock.patch.dict(os.environ, {"ENGRAM_ENV_FILE": "/nonexistent"}, clear=True), \
              mock.patch("store.store.connect", side_effect=AssertionError("must not connect")), redirect_stdout(buf):
-            self.assertEqual(CS.main([]), 0)
-        self.assertIn("已关闭", buf.getvalue())
+            self.assertEqual(CS.main(["--apply"]), 2)
+        self.assertIn("没配 CLUSTER_MODEL",buf.getvalue())
 
     def test_flag_is_registered_default_off(self):
         import flags
-        self.assertFalse(flags.DEFAULTS["CLUSTER_SUMMARY"])
+        self.assertNotIn("CLUSTER_SUMMARY",flags.DEFAULTS)
 
     def test_nightly_script_exists_and_installs_no_crontab(self):
         p = ROOT / "maintenance" / "nightly-cluster.sh"

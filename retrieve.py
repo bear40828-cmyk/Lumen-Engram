@@ -19,7 +19,7 @@
 
 所以这里是两者合一：L1 给一个**候选顺序**（不是唯一答案），然后按顺序一层层查，
 每查完一层交给 `metamem.judge` 判够不够，够了就停手，不够才继续往下升级。
-（2026-10-28 起这一步默认关闭，见 flags.py 的 METAMEM；判够不够不再有第三层。）
+混合召回固定执行证据检查。
 
     python3 retrieve.py "上次那个星光湾是哪年"
     python3 retrieve.py --trace "我喜欢什么颜色"
@@ -35,7 +35,6 @@ ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
 import persona  # noqa: E402
 
-import flags                                      # noqa: E402
 import working                                    # noqa: E402
 from router import Decision, keywords, route      # noqa: E402
 from store.store import connect, search           # noqa: E402
@@ -289,11 +288,10 @@ def retrieve(con, text: str, *, who: str | None = None,
         d = vote
 
     base_terms = d.queries or keywords(text)
-    if flags.on("METAMEM"):                # 同义写法补词（生日↔某年某月某日生）；跟元记忆的「问谁的事」一起开
-        import router as _r
-        # 必须在 by_rarity 之前补：light 档只取前两个词，补在最后会被截掉；补进去后按稀有度排，
-        # 「日生」这种库里很少的词自然排前面（2026-10-29 大样本实测发现：补在最后时 light 档根本用不上）。
-        base_terms = _r.expand_aliases(text, list(base_terms))
+    import router as _r
+    # 必须在 by_rarity 之前补：light 档只取前两个词，补在最后会被截掉；补进去后按稀有度排，
+    # 「日生」这种库里很少的词自然排前面（2026-10-29 大样本实测发现：补在最后时 light 档根本用不上）。
+    base_terms = _r.expand_aliases(text, list(base_terms))
     terms = by_rarity(con, base_terms)
     if d.depth == "light":
         terms = terms[:LIGHT_TERMS]      # light 档仍只拿两个词，但拿的是最稀有的两个
@@ -315,103 +313,30 @@ def retrieve(con, text: str, *, who: str | None = None,
 
     res = Result(True, depth=d.depth, goal_rel=goal_rel, goal_why=goal_why,
                  terms=terms, task_type=task, order=order, reason=d.reason)
-    # 2026-10-28（任务二·步骤3）：默认走混合召回（FTS + 向量 → RRF 合并 → hook 里精排）。
-    # 上面的 L1 分类 / order 只剩「header 里显示哪类问题」的用途；
-    # 旧的六类分层 + 逐层升级循环原样保留在下面，ENGRAM_LAYERED_RETRIEVE=1 回滚。
-    if not flags.on("LAYERED_RETRIEVE"):
-        import hybrid
-        hint = None
-        if who is None and flags.on("CONTEXT_ROUTE"):      # 按上下文分发（按人物）：没人显式指定 who 时才推
-            try:
-                import router as _router
-                hint = _router.infer_who(text)
-            except Exception:                              # noqa: BLE001
-                hint = None
-        res = hybrid.run(con, text, res, terms=terms, light=(d.depth == "light"),
-                         goal_rel=goal_rel, goal_why=goal_why, who_hint=hint)
-        res.who_hint = hint
-        if flags.on("METAMEM"):
-            # 混合召回不走旧分层循环，metamem 的证据体检（打架/作废）要在这里补上；
-            # 「够不够」那半（FOK/TOT）已知循环论证，不在这里用。
-            import metamem
-            # 问的是谁的事，就把那个人的事排前面（问「我生日」不拿助理的生日顶上）；只换顺序，不丢条目
-            metamem.annotate_actors(con, res.hits) if metamem.asked_subject(text) else None
-            res.hits = metamem.prefer_subject(text, res.hits)
-            # lexical=False：字面「还没做/做了」那条在真问句上 4 次报警 3 次是误报
-            # （「Lumen」「打架」这种满库都是的词），混合召回只用 fact_key 那条。
-            ev = metamem.check_evidence(con, res.hits, terms=terms, lexical=False)
-            if ev.conflicts:
-                res.conflicts = tuple(dict.fromkeys(res.conflicts + ev.conflicts))
-        if subject:                    # who＝只看谁的事实（MCP/CLI 文档一直这么写；以前混合召回里丢了）
-            res.hits = [h for h in res.hits if h.get("subject") == subject]
-        return res
-
-    seen: dict[str, dict] = {}
-
-    empty_streak = 0
-    for layer in order:
-        got: list[dict] = []
-        for rank, t in enumerate(terms):
-            for h in probe(con, t, layer=layer, limit=per_layer, subject=subject):
-                if h["ext_id"] not in seen:
-                    h["term_rank"] = rank      # 0 = 最稀有的那个词找回来的
-                    seen[h["ext_id"]] = h
-                    got.append(h)
-        # 传原始问句而不是检索词：期待类型是从疑问词里读出来的，
-        # 而检索词命中是必然的，拿它判够不够就是循环论证（见 metamem.py 文件头）。
-        # 带证据体检的判据（GPT 拧的第三颗螺丝）：字段在不等于可信，
-        # 二手来源要打折、已作废的不算、自己打架的一律判不够。
-        #
-        # 2026-10-28（任务二·步骤2）：「要不要翻」已经有两层（router 规则 + rerank 模型精排）在管，
-        # metamem 的 FOK/TOT 是第三层，而且判的是「检索词命中」够不够——循环论证，
-        # 还出过「问颜色判够了却一条颜色都没答上」的缺陷。
-        # 默认关：不再在每层之后判够不够，交给精排挑。开 ENGRAM_METAMEM=1 可恢复旧行为。
-        # 软话不翻旧账的豁免在 router.route（上面 d.reason 里的「软话」），与 metamem 无关，不受影响。
-        if flags.on("METAMEM"):
-            import metamem
-            j, ev = metamem.judge_with_evidence(con, text, got, terms=terms)
-            if ev.conflicts:
-                res.conflicts = tuple(dict.fromkeys(res.conflicts + ev.conflicts))
-            res.steps.append(Step(layer, len(got), j.fok, j.tot, j.enough, j.reason,
-                                  j.expects, j.answered))
-            enough = j.enough
-        else:
-            res.steps.append(Step(layer, len(got), 0.0, False, False,
-                                  "不判够不够（metamem 已摘，交给精排）"))
-            enough = False
-        res.hits.extend(got)
-        if enough:
-            break
-        if flags.on("METAMEM"):
-            res.escalations += 1
-        empty_streak = empty_streak + 1 if not got else 0
-        if empty_streak >= MAX_EMPTY:
-            res.steps.append(Step("停手", 0, 0.0, False, False,
-                                  f"连着 {MAX_EMPTY} 层空手，不再往下翻"))
-            break
-        if len(res.hits) >= hard_cap:
-            break
-
-    if d.depth == "light":
-        res.escalations = 0      # light 本来就不升级，别记成升级了一次
-    # ── 六维加权里的「当前任务相关性」：跟手上这件事对得上的往前排。
-    # 只动排序，不动存在——这是 store.py 第一条铁律。
-    if goal_rel >= GOAL_STRONG and goal_why:
-        anchor = goal_why.split("「", 1)[-1].rstrip("」")
-        for h in res.hits:
-            h["goal_boost"] = round(
-                GOAL_WEIGHT * working._overlap(h.get("content") or "", anchor), 4)
-    # 排序先看「是哪个词找回来的」，再看激活度。
-    #
-    # 起因：问「那次公园挺好看的」，排第一的是一份跟公园无关的
-    # 完工报告——因为最后只按激活度排，一条高激活度但离题的记录能盖过正相关的。
-    # 检索词已经按稀有度排过了（越少见越值钱），那么**最稀有那个词找回来的东西
-    # 就该排在前面**，激活度只在同一档里比。
-    res.hits = sorted(
-        res.hits,
-        key=lambda h: (h.get("term_rank", 9),
-                       -(float(h.get("score") or 0) + float(h.get("goal_boost") or 0)))
-    )[:hard_cap]
+    import hybrid
+    hint = None
+    if who is None:      # 按上下文分发（按人物）：没人显式指定 who 时才推
+        try:
+            import router as _router
+            hint = _router.infer_who(text)
+        except Exception:                              # noqa: BLE001
+            hint = None
+    res = hybrid.run(con, text, res, terms=terms, light=(d.depth == "light"),
+                     goal_rel=goal_rel, goal_why=goal_why, who_hint=hint)
+    res.who_hint = hint
+    # 混合召回不走旧分层循环，metamem 的证据体检（打架/作废）要在这里补上；
+    # 「够不够」那半（FOK/TOT）已知循环论证，不在这里用。
+    import metamem
+    # 问的是谁的事，就把那个人的事排前面（问「我生日」不拿助理的生日顶上）；只换顺序，不丢条目
+    metamem.annotate_actors(con, res.hits) if metamem.asked_subject(text) else None
+    res.hits = metamem.prefer_subject(text, res.hits)
+    # lexical=False：字面「还没做/做了」那条在真问句上 4 次报警 3 次是误报
+    # （「Lumen」「打架」这种满库都是的词），混合召回只用 fact_key 那条。
+    ev = metamem.check_evidence(con, res.hits, terms=terms, lexical=False)
+    if ev.conflicts:
+        res.conflicts = tuple(dict.fromkeys(res.conflicts + ev.conflicts))
+    if subject:                    # who＝只看谁的事实（MCP/CLI 文档一直这么写；以前混合召回里丢了）
+        res.hits = [h for h in res.hits if h.get("subject") == subject]
     return res
 
 

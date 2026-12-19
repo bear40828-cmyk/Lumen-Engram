@@ -94,7 +94,7 @@ class TimelineWiring(Base):
         self.assertIsNone(self.run_target({"ENGRAM_INVALIDATE_CHAIN": "1"}, 0))
 
     def test_both_on_returns_old(self):
-        t = self.run_target({"ENGRAM_TIMELINE": "1", "ENGRAM_INVALIDATE_CHAIN": "1"}, 0)
+        t = self.run_target({"TIMELINE_MODEL":"fixture"}, 0)
         self.assertIsNotNone(t)
         self.assertEqual(t[0]["id"], self.old)      # (旧事, 槽描述)
 
@@ -107,7 +107,7 @@ class TimelineWiring(Base):
 
     def test_dup_new_fact_does_not_seal_old(self):
         self.fact("小测说sims4游戏已经不做了", "2026-09-22")
-        t = self.run_target({"ENGRAM_TIMELINE": "1", "ENGRAM_INVALIDATE_CHAIN": "1"}, 0)
+        t = self.run_target({"TIMELINE_MODEL":"fixture"}, 0)
         self.assertIsNone(t)
 
     def test_supersede_keeps_old_text(self):

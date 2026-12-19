@@ -9,7 +9,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from extract import timeline  # noqa: E402
 
-ON = {"ENGRAM_ENV_FILE": "/nonexistent", "ENGRAM_TIMELINE": "1"}
+ON = {"ENGRAM_ENV_FILE": "/nonexistent", "TIMELINE_MODEL":"fixture"}
 OLDS = [{"content": "小林在用旧手机", "valid_from": "2026-09-01"},
         {"content": "小林周三去了牙科", "valid_from": "2026-09-03"},
         {"content": "小林打算周六去爬山", "valid_from": "2026-09-05"}]
@@ -60,7 +60,7 @@ class SupersedeV4(unittest.TestCase):
             self.assertIsNone(idx)
 
     def test_confirm_pass_must_agree(self):
-        env = {"ENGRAM_TIMELINE_CONFIRM": "1"}
+        env = {"TIMELINE_CONFIRM_MODEL":"fixture"}
         first = reply(item(0, "updates", "state", "小林用什么手机"))
         (idx, _), m = self.judge(first, reply(item(0, "enriches")), env=env)
         self.assertIsNone(idx)
@@ -74,7 +74,7 @@ class SupersedeV4(unittest.TestCase):
         self.assertEqual(m.call_count, 1)
 
     def test_confirm_only_sees_the_flagged_old(self):
-        env = {"ENGRAM_TIMELINE_CONFIRM": "1"}
+        env = {"TIMELINE_CONFIRM_MODEL":"fixture"}
         _, m = self.judge(reply(item(2, "updates", "plan", "q")), reply(item(0, "updates", "plan", "q")), env=env)
         prompt = m.call_args.args[0][1]["content"]
         self.assertIn("[0]（2026-09-05）小林打算周六去爬山", prompt)
@@ -84,11 +84,10 @@ class SupersedeV4(unittest.TestCase):
 class ConfirmFlag(unittest.TestCase):
     def test_registered_default_off_and_env_on(self):
         import flags
-        self.assertIn("TIMELINE_CONFIRM", flags.DEFAULTS)
+        self.assertNotIn("TIMELINE_CONFIRM", flags.DEFAULTS)
         with mock.patch.dict(os.environ, {"ENGRAM_ENV_FILE": "/nonexistent"}, clear=True):
-            self.assertFalse(flags.on("TIMELINE_CONFIRM"))
             self.assertFalse(timeline._confirm_on())
-        with mock.patch.dict(os.environ, {"ENGRAM_ENV_FILE": "/nonexistent", "ENGRAM_TIMELINE_CONFIRM": "1"}, clear=True):
+        with mock.patch.dict(os.environ, {"ENGRAM_ENV_FILE": "/nonexistent", "TIMELINE_CONFIRM_MODEL":"fixture"}, clear=True):
             self.assertTrue(timeline._confirm_on())
 
 

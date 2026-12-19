@@ -9,7 +9,7 @@ class BranchFixesTest(unittest.TestCase):
   data={'prompt':'【测试当前联系人资料｜元数据】\n文件已过时\n\nLumen页面需要哪些功能？'}
   seen=[]
   def skip(t):seen.append(t);return 'test exit'
-  with patch('sys.stdin',io.StringIO(json.dumps(data))),patch.object(flags,'on',return_value=False),patch.object(flags,'raw',return_value=None),patch.object(hook,'pre_recall_skip',side_effect=skip),patch.object(hook,'log'):
+  with patch('sys.stdin',io.StringIO(json.dumps(data))),patch.object(hook,'pre_recall_skip',side_effect=skip),patch.object(hook,'log'):
    self.assertEqual(hook.main(),0)
   self.assertEqual(seen,['Lumen页面需要哪些功能？'])
  def test_skip_does_not_claim_context_selection(self):

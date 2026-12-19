@@ -101,7 +101,7 @@ def call_model_ex(chunk_text: str) -> tuple[list[dict], dict]:
         raise
     m = re.search(r"\{.*\}", r.text, re.S)
     got = json.loads(m.group(0) if m else r.text)
-    facts = (got.get("facts", []) or []) + FE.call_model_old(chunk_text)   # 召回补偿（默认关）：旧抽取器候选并进来
+    facts = (got.get("facts", []) or [])
     u = r.usage or {}
     return facts, {"route": r.route, "model": r.model,
                    "tokens_in": u.get("prompt_tokens"), "tokens_out": u.get("completion_tokens")}
@@ -254,11 +254,11 @@ def _near_dup(con, subject, content, when, ev_ids):
 
 
 def _timeline_target(con, ok):
-    """新事是否让某条旧事「可能过时」：两个开关（TIMELINE、INVALIDATE_CHAIN）都开才判，否则 None。
+    """新事是否让某条旧事「可能过时」：指定时间线模型才判，否则 None。
     返回 (旧事, 槽描述) 或 None。旧事只在 candidate、没钉住的里面找（见 timeline.candidates）。
     2026-10-29 降级：判中也只在新事入库后写一条「可能过时」软标记（stale.mark），**不封旧事、不改状态**。"""
     import flags
-    if not (flags.on("TIMELINE") and flags.on("INVALIDATE_CHAIN")):
+    if not flags.configured("TIMELINE_MODEL"):
         return None
     # 先把必然过不了 stale.check 的挡在模型调用之前（省钱）：新的必须是她的事、而且有她本人说话的证据
     import echo
@@ -288,7 +288,9 @@ def _write_chunk(con, key, chunk, facts, run_id, kind, c, meta, t0, n_chunks, *,
     # 判「新事让哪条旧事可能过时」要调模型（最长 30 秒/次），不能在写事务里做：先在事务外判完（只读），
     # 事务里 stale.mark 还会再验一遍（2026-10-29 修：以前在 BEGIN IMMEDIATE 里调模型，会长时间占着写锁）
     gated = FE.gate_pass(facts, chunk)
-    targets = [(_timeline_target(con, ok) if ok else None) for ok, _why in gated]
+    # The native session collector is strictly offline, including timeline checks.
+    targets = [(_timeline_target(con, ok) if ok and not key.startswith("lumen-session://") else None)
+               for ok, _why in gated]
     con.execute("BEGIN IMMEDIATE")
     try:
         import value_gate as VG
@@ -375,7 +377,8 @@ def due_sessions(con, now_dt: dt.datetime, only: str | None = None) -> list[dict
     base = baseline(con)
     base = 0 if base is None else base
     keys = [r[0] for r in con.execute(
-        "SELECT DISTINCT source_path FROM evidence WHERE id>? AND source_kind='chat' AND source_path IS NOT NULL",
+        "SELECT DISTINCT source_path FROM evidence WHERE id>? AND source_kind='chat' "
+        "AND source_path IS NOT NULL AND source_path NOT LIKE 'lumen-session://%'",
         (base,))]
     out = []
     for key in keys:

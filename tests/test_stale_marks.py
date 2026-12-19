@@ -58,9 +58,9 @@ class Gate(Base):
         self.assertEqual(self.row(self.new), before_new)
         self.assertIsNone(self.row(self.old)[1])
 
-    def test_off_by_default_writes_nothing(self):
-        self.assertIsNone(self.mark(env=OFF))
-        self.assertEqual(self.marks(), 0)
+    def test_soft_mark_needs_no_flag(self):
+        self.assertIsNotNone(self.mark(env=OFF))
+        self.assertEqual(self.marks(), 1)
 
     def test_newer_must_be_users_own_words(self):
         # 证据只有助理在说（助理转述）。入库防回声本来就会拦；confirmed 能绕过入库那道，这里测的是标记这一道也拦
@@ -131,11 +131,11 @@ class Reading(Base):
             stale.mark(self.con, self.old, self.new, slot="用什么手机")
             self.con.commit()
 
-    def test_marks_for_only_when_flag_on(self):
+    def test_marks_visible_without_flag(self):
         with mock.patch.dict(os.environ, ON, clear=True):
             self.assertEqual(stale.marks_for(self.con, [self.old])[self.old]["ext_id"], self.new)
         with mock.patch.dict(os.environ, OFF, clear=True):
-            self.assertEqual(stale.marks_for(self.con, [self.old]), {})
+            self.assertEqual(stale.marks_for(self.con, [self.old])[self.old]["ext_id"], self.new)
 
     def test_latest_new_wins(self):
         n3 = self.fact("我换了黑色手机", "2026-10-02")
@@ -177,7 +177,7 @@ class Wiring(Base):
         eid = add_evidence(self.con, source_kind="chat", source_actor=U, source_locator="conv:t#msg:901",
                            content="我换了绿色手机", occurred_at="2026-09-20")
         ok = {"subject": U, "content": "我换了绿色手机", "occurred_at": "2026-09-20", "evidence_id": eid}
-        with mock.patch.dict(os.environ, {**ON, "ENGRAM_TIMELINE": "1"}, clear=True), \
+        with mock.patch.dict(os.environ, {**ON, "TIMELINE_MODEL": "fixture"}, clear=True), \
              mock.patch("extract.timeline.candidates", return_value=[{"ext_id": old, "content": "x"}]), \
              mock.patch("extract.timeline.judge", return_value=(0, "用什么手机｜换了")):
             tgt = DS._timeline_target(self.con, dict(ok))
@@ -213,7 +213,7 @@ class WriteChunkWiring(Base):
             return 0, "她用什么手机｜换了"
         before_old = self.row(old)
         old_row = dict(self.con.execute("SELECT * FROM facts WHERE ext_id=?", (old,)).fetchone())
-        with mock.patch.dict(os.environ, {**ON, "ENGRAM_TIMELINE": "1"}, clear=True), \
+        with mock.patch.dict(os.environ, {**ON, "TIMELINE_MODEL": "fixture"}, clear=True), \
              mock.patch("extract.timeline.candidates", return_value=[old_row]), \
              mock.patch("extract.timeline.judge", fake_judge):
             res = DS._write_chunk(self.con, "sess1", chunk, facts, "run_t1", "manual", {}, {},
@@ -227,7 +227,7 @@ class WriteChunkWiring(Base):
     def test_non_user_new_fact_never_reaches_the_model(self):
         import extract.distill_slice as DS
         ok = {"subject": C, "content": "助理换了绿色主题", "occurred_at": "2026-09-20", "evidence_id": 1}
-        with mock.patch.dict(os.environ, {**ON, "ENGRAM_TIMELINE": "1"}, clear=True), \
+        with mock.patch.dict(os.environ, {**ON, "TIMELINE_MODEL": "fixture"}, clear=True), \
              mock.patch("extract.timeline.judge", side_effect=AssertionError("must not call")):
             self.assertIsNone(DS._timeline_target(self.con, ok))
 
@@ -239,7 +239,7 @@ class BackfillAndQuoting(Base):
         old = self.fact("我用 AND-OR 这个记账 app", "2026-09-01")
         record_class(self.con, self.con.execute("SELECT id FROM facts WHERE ext_id=?", (old,)).fetchone()[0],
                      "semantic", 0.8, "extract-llm-v1")
-        with mock.patch.dict(os.environ, {**OFF, "ENGRAM_TIMELINE": "1"}, clear=True), \
+        with mock.patch.dict(os.environ, {**OFF, "TIMELINE_MODEL": "fixture"}, clear=True), \
              mock.patch.object(timeline, "keywords", return_value=["AND-OR", "记账"]):
             got = timeline.candidates(self.con, U, "我不用 AND-OR 了", "2026-09-20")
         self.assertEqual([g["ext_id"] for g in got], [old])
@@ -253,7 +253,7 @@ class BackfillAndQuoting(Base):
             record_class(self.con, self.con.execute("SELECT id FROM facts WHERE ext_id=?", (e,)).fetchone()[0],
                          "semantic", 0.8, "extract-llm-v1")
         before = (self.row(old), self.row(new))
-        with mock.patch.dict(os.environ, {**ON, "ENGRAM_TIMELINE": "1"}, clear=True), \
+        with mock.patch.dict(os.environ, {**ON, "TIMELINE_MODEL": "fixture"}, clear=True), \
              mock.patch("extract.timeline.candidates", side_effect=lambda con, s, c, b: (
                  [dict(r) for r in con.execute("SELECT * FROM facts WHERE ext_id=?", (old,))] if "绿色" in c else [])), \
              mock.patch("extract.timeline.judge", return_value=(0, "用什么手机｜换了")):

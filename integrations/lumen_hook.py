@@ -19,12 +19,15 @@ import recall_switch
 SUBMIT = "UserPromptSubmit"
 START = "SessionStart"
 LIMIT = 1_048_576
+HISTORY_LIMIT = 8 * LIMIT
 
 
 def codex_history(data):
     """Read only this rollout's bounded tail. Never use tool outputs or developer messages."""
     try:
-        path = Path(data["transcript_path"]).resolve(strict=True)
+        from integrations.session_sync import clean, locate
+        path = (Path(data["transcript_path"]).resolve(strict=True) if data.get("transcript_path")
+                else locate("codex", data["session_id"]))
         home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
         if not path.is_relative_to((home / "sessions").resolve()) or path.suffix != ".jsonl" or not path.is_file():
             return [], False
@@ -33,14 +36,16 @@ def codex_history(data):
             info = meta["payload"]
             if meta["type"] != "session_meta" or info["id"] != data["session_id"]:
                 return [], False
+            if info.get("cwd") and Path(info["cwd"]).resolve() != Path(data["cwd"]).resolve():
+                return [], False
             src = info.get("source")
             if info.get("forked_from_id") or isinstance(src, dict) and "subagent" in src:
                 return [], False
-            start = max(0, f.seek(0, 2) - LIMIT)
+            start = max(0, f.seek(0, 2) - HISTORY_LIMIT)
             f.seek(start)
             if start:
                 f.readline()
-            lines = f.read(LIMIT).splitlines()
+            lines = f.read(HISTORY_LIMIT).splitlines()
         events, items = [], []
         for raw in lines:
             try:
@@ -60,11 +65,12 @@ def codex_history(data):
                     continue
                 kind = "input_text" if role == "user" else "output_text"
                 text = "\n".join(b["text"] for b in p["content"] if b.get("type") == kind).strip()
-                if text and not text.startswith(("<", "# AGENTS.md", "【记忆库")):
+                text = clean(text)
+                if text:
                     items.append(text)
         history = events or items
         # The shared hook removes a current-message duplicate exactly once.
-        first = not start and (not history or len(history) == 1 and history[0].strip() == data["prompt"].strip())
+        first = not start and (not history or len(history) == 1 and history[0].strip() == clean(data["prompt"]))
         return history[-12:], first
     except (ValueError, OSError, AttributeError, KeyError, TypeError, RuntimeError):
         return [], False
@@ -169,14 +175,21 @@ def dispatch(args, data):
     history, first = [], False
     recall = event == SUBMIT and recall_switch.enabled(ROOT)
     if event == SUBMIT:
-        if not recall and not (args.handoff or args.nightly_subject):
-            return {}
+        needs_history = recall or args.handoff or args.nightly_subject
+        if not needs_history:
+            if args.client not in ("codex", "dsh"):
+                return {}
+            import flags
+            if not flags.collecting(args.client):
+                return {}
         prompt = data.get("prompt")
         if not isinstance(prompt, str) or not prompt.strip() or len(prompt) > 65536:
             return {}
-        if args.client == "codex":
+        if needs_history and args.client == "codex":
             history, first = codex_history(data)
-        elif args.client == "dsh":
+            if data.get("transcript_path") and not history and not first:
+                history, first = codex_history(dict(data, transcript_path=None))
+        elif needs_history and args.client == "dsh":
             history = [x for x in data.get("dialogue", [])[-12:] if isinstance(x, str)]
             first = data.get("startup") is True
     sections = []
@@ -185,11 +198,36 @@ def dispatch(args, data):
     except Exception:
         # A malformed/locked snapshot must not turn off per-prompt recall.
         pass
+    housing = False
+    note = ""
+    if event == SUBMIT and args.client in ("codex", "dsh"):
+        try:
+            from integrations import session_sync
+            note = session_sync.submit(args.client, data, first and recall, args.trace)
+            import flags
+            if recall and flags.settings()[0]["CLIENT"] == args.client:
+                from integrations import dreaming
+                path = session_sync.locate(args.client, sid)
+                with session_sync.transcript(args.client, path) as stream:
+                    scope, _ = session_sync.identity(stream, args.client, sid, data["cwd"])
+                summary, housing = dreaming.context(ROOT, scope, prompt, first)
+                if summary:
+                    sections.append(summary)
+                    note = ""
+        except Exception:
+            pass  # Session I/O must never prevent recall.
+        if note:
+            sections.append(note)
     status = "startup" if event == START else "disabled"
     if recall:
+        from integrations.dreaming import GREETING
+    if recall and GREETING.fullmatch(prompt.strip()):
+        status = "greeting"
+    elif recall:
         key = sha256(json.dumps([args.client, args.workspace, sid]).encode()).hexdigest()
         text, status = run_child("hooks_engram_recall.py",
-                                 {"prompt": prompt, "_dialogue": history}, args.timeout,
+                                 {"prompt": prompt, "_dialogue": history,
+                                  "_housing": housing}, args.timeout,
                                  key if args.client == "codex" else None)
         if text:
             sections.append(text)
@@ -216,6 +254,9 @@ def safe_dispatch(args, data):
 
 
 def main():
+    # DSH starts the adapter in the project, which need not be the Lumen install.
+    os.chdir(ROOT)
+    os.environ["ENGRAM_HOME"] = str(ROOT)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--client", choices=["codex", "dsh", "bridge", "mcp"], default="codex")
     parser.add_argument("--workspace", required=True)

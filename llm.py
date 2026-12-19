@@ -41,14 +41,15 @@ LOG_FILE = ROOT / "llm-route.log"
 
 PURPOSE_MODEL_VARS = {
     "extract": ("EXTRACT_MODEL",),
+    "timeline": ("TIMELINE_MODEL",),
     "rerank": ("RERANK_MODEL",),
     # 夜间聚类归纳（maintenance/cluster_summarize.py）：可单独配 CLUSTER_MODEL；没配就退回 EXTRACT_MODEL / DIGEST_MODEL（--apply 时 cluster_summarize 会因此拒绝，要显式配）
     "consolidate": ("CLUSTER_MODEL", "EXTRACT_MODEL"),
-    # 任务三：RERANK_FLASH 开了，rerank.py 用这个用途；没配 RERANK_FLASH_MODEL 就退回 RERANK_MODEL / DIGEST_MODEL（行为不变）
+    # 配置 RERANK_FLASH_MODEL 后，rerank.py 用这个用途；没配 RERANK_FLASH_MODEL 就退回 RERANK_MODEL / DIGEST_MODEL（行为不变）
     "rerank_flash": ("RERANK_FLASH_MODEL", "RERANK_MODEL"),
     # 召回改造（第 3 层）：把含糊的话改写成 2~3 个具体检索问句；便宜档就够。没配 REWRITE_MODEL 退回 RERANK_FLASH_MODEL / RERANK_MODEL
     "rewrite": ("REWRITE_MODEL", "RERANK_FLASH_MODEL", "RERANK_MODEL"),
-    # 2026-10-29: second-opinion pass of extract/timeline.py (ENGRAM_TIMELINE_CONFIRM=1); unset -> EXTRACT_MODEL / DIGEST_MODEL
+    # 2026-10-29: second-opinion pass of extract/timeline.py; unset -> EXTRACT_MODEL / DIGEST_MODEL
     "timeline_confirm": ("TIMELINE_CONFIRM_MODEL", "EXTRACT_MODEL"),
     # 跨窗接力：给没有 /compact 摘要的上个窗口补写交接摘要（handoff_build.py）；没配 HANDOFF_MODEL 退回 DIGEST_MODEL
     "handoff": ("HANDOFF_MODEL",),

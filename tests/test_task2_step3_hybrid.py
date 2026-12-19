@@ -84,10 +84,10 @@ class OnRealStore(unittest.TestCase):
             r = self.run_r(vec=v)
         self.assertNotIn("fact_vecA", [h["ext_id"] for h in r.hits])
 
-    def test_layered_flag_rolls_back(self):
+    def test_obsolete_flag_cannot_override_hybrid(self):
         self.fact("我们去看了星光湖，脚印会亮")
         r = self.run_r(env={**ENV, "ENGRAM_LAYERED_RETRIEVE": "1"})
-        self.assertEqual(r.mode, "layered")
+        self.assertEqual(r.mode, "hybrid")
         self.assertTrue(r.should_recall)
 
     def test_soft_talk_still_skips(self):

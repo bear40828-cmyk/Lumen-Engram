@@ -113,12 +113,6 @@ def main() -> int:
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--db")
     args = ap.parse_args()
-    try:
-        import flags
-        if flags.on("RAW_ONLY") and not flags.on("DISTILL_SLICE"):
-            print("警告：RAW_ONLY=1 但 DISTILL_SLICE=0——只存原话、没有任何东西把它们变成事。", file=sys.stderr)
-    except Exception:                                              # noqa: BLE001
-        pass
     import time
     files = args.files or sorted(p for p in PROJ.glob("*.jsonl")
                                  if time.time() - p.stat().st_mtime <= args.since_days * 86400)

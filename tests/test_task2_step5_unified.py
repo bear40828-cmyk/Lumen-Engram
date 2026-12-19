@@ -47,61 +47,25 @@ class Base(unittest.TestCase):
             return unified.decide(self.con, subject="tester", content=content, evidence_rows=rows, **kw)
 
 
-class FlagOffIsOldBehaviour(Base):
-    def test_equals_rules_chain(self):
+class EvidenceOnly(Base):
+    def test_retired_settings_never_trigger_classification(self):
         for c in SAMPLES:
-            with self.subTest(c=c):
-                u = self.decide(OFF, c)
-                v = judge(self.con, subject="tester", content=c, evidence_rows=VER)
-                self.assertEqual((u.promote, u.reason, u.code), (v.promote, v.reason, v.code))
-                if v.promote:
-                    k = classify(c, "tester")
-                    self.assertEqual((u.fact_type, u.type_conf, u.type_why), k)
-                    self.assertEqual((u.fact_key, u.value, u.polarity, u.eligible), match(c))
-                    self.assertEqual((u.importance, u.confidence), (v.importance, v.confidence))
-                self.assertEqual(u.source, "rules")
+            for env in (ON, OFF):
+                with self.subTest(content=c,env=env):
+                    chat = mock.Mock(return_value=reply())
+                    u = self.decide(env,c,chat=chat)
+                    chat.assert_not_called()
+                    self.assertFalse(u.promote)
+                    self.assertEqual(u.subject, "tester")
 
-
-class LLMPath(Base):
-    def test_llm_promote_with_registry_key(self):
-        c = "小测（2026-10-20 10:00）：我考某大学，报计算机技术"
-        r = reply(fact_type="semantic", fact_key="education.target_school", quote="我考某大学", slots=["专名"])
-        u = self.decide(ON, c, chat=mock.Mock(return_value=r))
-        self.assertTrue(u.promote)
-        self.assertEqual((u.source, u.fact_type, u.fact_key, u.value), ("llm", "semantic", "education.target_school", "某大学"))
-        self.assertTrue(u.eligible)
-
-    def test_invented_key_becomes_null(self):
-        u = self.decide(ON, chat=mock.Mock(return_value=reply(fact_key="made.up.key")))
-        self.assertTrue(u.promote)
-        self.assertIsNone(u.fact_key)
-
-    def test_bad_quote_falls_back_to_rules(self):
-        u = self.decide(ON, chat=mock.Mock(return_value=reply(quote="原话里根本没有的一句话")))
-        self.assertEqual(u.source, "rules")
-        self.assertIn("退回规则", u.reason)
-
-    def test_bad_schema_falls_back(self):
-        for bad in ("不是 JSON", '{"promote": "yes"}', reply(fact_type="weird"), reply(subject="stranger")):
-            with self.subTest(bad=bad):
-                u = self.decide(ON, chat=mock.Mock(return_value=bad))
-                self.assertEqual(u.source, "rules")
-
-    def test_llm_error_falls_back(self):
-        u = self.decide(ON, chat=mock.Mock(side_effect=llm.LLMNotConfigured("x")))
-        self.assertEqual(u.source, "rules")
-        self.assertIn("LLM 不可用", u.reason)
-        v = judge(self.con, subject="tester", content=SAMPLES[3], evidence_rows=VER)
-        self.assertEqual(u.promote, v.promote)
-
-    def test_llm_says_no(self):
-        u = self.decide(ON, chat=mock.Mock(return_value='{"promote": false}'))
-        self.assertFalse(u.promote)
-        self.assertEqual(u.code, "llm_no")
-
-    def test_slots_filtered_to_known_names(self):
-        u = self.decide(ON, chat=mock.Mock(return_value=reply(slots=["偏好", "乱编的槽"])))
-        self.assertEqual(u.slots, ("偏好",))
+    def test_pins_still_use_local_rules(self):
+        for c in SAMPLES:
+            u = self.decide(OFF,c,user_pinned=True)
+            v = judge(self.con,subject="tester",content=c,evidence_rows=VER,user_pinned=True)
+            self.assertEqual((u.promote,u.code),(v.promote,v.code))
+            if u.promote:
+                self.assertEqual((u.fact_type,u.type_conf,u.type_why),classify(c,"tester"))
+                self.assertEqual((u.fact_key,u.value,u.polarity,u.eligible),match(c))
 
 
 class Guardrails(Base):
@@ -112,15 +76,15 @@ class Guardrails(Base):
     def test_unverified_evidence(self):
         u = self.decide(ON, rows=[{"verification_status": "uncertain"}])
         self.assertFalse(u.promote)
-        self.assertEqual(u.code, "evidence_unverified")
+        self.assertEqual(u.code, "raw_only")
 
     def test_emoji_only(self):
-        self.assertEqual(self.decide(ON, SAMPLES[5]).code, "no_text")
+        self.assertEqual(self.decide(ON, SAMPLES[5]).code, "raw_only")
 
     def test_duplicate(self):
         c = SAMPLES[3]
         promote(self.con, subject="tester", fact_type="preference", content=c, importance=0.5, confidence=0.7)
-        self.assertEqual(self.decide(ON, c).code, "duplicate")
+        self.assertEqual(self.decide(ON, c).code, "raw_only")
 
     def test_pinned_goes_through_rules(self):
         u = self.decide(ON, SAMPLES[2], user_pinned=True)
@@ -141,12 +105,14 @@ class FromChannelEndToEnd(unittest.TestCase):
             orig_connect, orig_argv = fc.connect, sys.argv
             fc.connect = lambda *a, **k: con
             try:
-                sys.argv = ["from_channel.py", str(p), "--promote-claude"]
+                sys.argv = ["from_channel.py", str(p)]
                 with mock.patch.dict(os.environ, env, clear=True), \
                         mock.patch.object(llm, "chat", chat or mock.Mock(side_effect=AssertionError("不该调"))):
                     fc.main()
             finally:
                 fc.connect, sys.argv = orig_connect, orig_argv
+            con = connect(Path(d) / "t.db")
+            self.assertEqual(con.execute("SELECT count(*) FROM evidence").fetchone()[0],1)
             row = con.execute("""SELECT f.subject, f.fact_type, c.reason FROM facts f
                                  LEFT JOIN fact_class c ON c.fact_id = f.id""").fetchall()
             con.close()
@@ -154,14 +120,13 @@ class FromChannelEndToEnd(unittest.TestCase):
 
     def test_flag_off_rules(self):
         rows = self.run_fc(OFF)
-        self.assertEqual(len(rows), 1)
-        self.assertNotEqual(rows[0][2], "unified-llm-v1")
+        self.assertEqual(rows, [])
 
     def test_flag_on_llm(self):
         r = json.dumps({"promote": True, "fact_type": "procedural", "subject": "claude", "fact_key": None,
                         "slots": ["规矩"], "confidence": 0.9, "quote": "以后一律纯文本回复"}, ensure_ascii=False)
         rows = self.run_fc(ON, chat=mock.Mock(return_value=r))
-        self.assertEqual(rows, [("claude", "procedural", "unified-llm-v1")])
+        self.assertEqual(rows, [])
 
 
 if __name__ == "__main__":

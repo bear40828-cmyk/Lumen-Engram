@@ -24,7 +24,7 @@
   · 向量失败/没配 → 空，照旧走 FTS（vectors.search 本来就吞所有异常）
   · 注入上限（hook 里 MAX_HITS=2）不在这里管，在 hook
 
-旧路径还在：ENGRAM_LAYERED_RETRIEVE=1 回滚（见 flags.py）。
+默认采用混合检索。
 """
 from __future__ import annotations
 

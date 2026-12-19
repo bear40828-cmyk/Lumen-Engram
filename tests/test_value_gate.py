@@ -148,16 +148,16 @@ class Wiring(unittest.TestCase):
                 {"id": 2, "source_actor": "tester", "occurred_at": "2026-10-01T00:01:00Z", "path": "p", "line": "L2",
                  "content": "小测（2026-10-01 10:01）：好，就这么定了，你说到要做到"}]
 
-    def test_flag_default_off_and_registered(self):
-        self.assertFalse(flags.DEFAULTS["VALUE_GATE"])
+    def test_screening_always_active(self):
+        self.assertNotIn("VALUE_GATE",flags.DEFAULTS)
         with mock.patch.dict(os.environ, {}, clear=False):
             os.environ.pop("ENGRAM_VALUE_GATE", None)
-            self.assertFalse(VG.enabled())
+            self.assertTrue(VG.enabled())
 
-    def test_off_means_old_prompt_and_old_check(self):
+    def test_retired_flag_preserves_new_prompt_and_old_inputs(self):
         with mock.patch.dict(os.environ, {"ENGRAM_VALUE_GATE": "0"}):
             self.assertIs(FE.build_prompt("X").startswith("下面是一段按时间排好的聊天原话"), True)
-            self.assertNotIn("预计会拒绝", FE.build_prompt("X"))
+            self.assertIn("预计会拒绝", FE.build_prompt("X"))
             ok, why = FE.check({"subject": "claude", "type": "procedural", "content": "助理甲答应以后改配置前先问小测",
                                 "quote": "以后改配置之前一定先问你一声", "src": 0, "confidence": 0.9}, self.chunk())
             self.assertIsNotNone(ok)
@@ -224,7 +224,7 @@ class Wiring(unittest.TestCase):
             self.assertEqual(VG.REJECTS["pre:heartbeat"], 1)
             self.assertEqual(VG.REJECTS["pre:ack"], 0)
         with mock.patch.dict(os.environ, {"ENGRAM_VALUE_GATE": "0"}):
-            self.assertEqual(len(FE.prefilter_evs(evs)), 3)
+            self.assertEqual(len(FE.prefilter_evs(evs)), 2)
 
 
 class GroundingWindow(unittest.TestCase):
@@ -433,8 +433,7 @@ class TrialFixes(unittest.TestCase):
             self.assertEqual(ok["type"], "procedural")
         with mock.patch.dict(os.environ, {"ENGRAM_VALUE_GATE": "0"}):
             ok, why = FE.check(f, self.CHUNK)
-            self.assertIsNone(ok)
-            self.assertIn("type 不对", why)               # 关闸时一字不差
+            self.assertEqual(ok["type"],"procedural")
 
     def test_quote_whitespace_insensitive_only_when_gate_on(self):
         f = {"keep": True, "category": "self_correction", "subject": "claude", "type": "procedural",
@@ -444,8 +443,7 @@ class TrialFixes(unittest.TestCase):
             self.assertIsNotNone(ok, why)
         with mock.patch.dict(os.environ, {"ENGRAM_VALUE_GATE": "0"}):
             ok, why = FE.check(f, self.CHUNK)
-            self.assertIsNone(ok)
-            self.assertIn("quote 在原话里找不到", why)
+            self.assertIsNotNone(ok,why)
 
 
 if __name__ == "__main__":

@@ -210,12 +210,12 @@ class ReattributeToUs(unittest.TestCase):
         self.assertEqual(ok["subject"], "tester")
         self.assertNotIn("reattributed", ok)
 
-    def test_gate_off_unchanged(self):
+    def test_legacy_flag_cannot_change_us_attribution(self):
         with mock.patch.dict(os.environ, {"ENGRAM_VALUE_GATE": "0"}):
             chunk = [ev(0, "claude", self.SUG), ev(1, "tester", "好呀，就这样")]
             ok, why = FE.check(self.fact(), chunk)
-            self.assertIsNone(ok)
-            self.assertIn("subject-echo", why)
+            self.assertIsNotNone(ok,why)
+            self.assertEqual(ok["subject"],"us")
 
 
 if __name__ == "__main__":

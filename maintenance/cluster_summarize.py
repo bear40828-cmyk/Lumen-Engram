@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Lumen Engram · 夜间向量聚类归纳（任务四·步骤3，2026-10-29，开关 ENGRAM_CLUSTER_SUMMARY，默认关）
+"""Lumen Engram · 夜间向量聚类归纳（任务四·步骤3，2026-10-29，按需运行）
 
 取代「按 fact_key 巩固」那条路（9485 条活事实只有 179 条有 fact_key，巩固只产出 3 条）。
 做法（用户和助手定的设计）：
@@ -516,7 +516,6 @@ def run(con, *, apply: bool = False, max_calls: int = MAX_CALLS, show: bool = Fa
 
 
 def main(argv=None) -> int:
-    import flags
     ap = argparse.ArgumentParser()
     ap.add_argument("--db")
     ap.add_argument("--apply", action="store_true")
@@ -525,9 +524,6 @@ def main(argv=None) -> int:
     ap.add_argument("--allow-inherit-model", action="store_true",
                     help="没配 CLUSTER_MODEL 也照跑（会退回 EXTRACT_MODEL，通常是更贵的强模型）")
     args = ap.parse_args(argv)
-    if not flags.on("CLUSTER_SUMMARY"):
-        print("聚类归纳已关闭（ENGRAM_CLUSTER_SUMMARY=1 才运行；见 flags.py），未做任何事。")
-        return 0
     if args.apply and not args.allow_inherit_model:
         import llm
         if not llm._get(llm.load_env(), "CLUSTER_MODEL"):

@@ -1,4 +1,4 @@
-"""「值不值得记」闸（任务三后续，2026-10-28；开关 ENGRAM_VALUE_GATE，默认关；已随 2026-10-28 部署上正式库，仍默认关）。
+"""记忆价值筛选和证据校验。
 
 防回声（echo.py）管「谁说的归谁」；这一层管「值不值得记」。思路借自几个开源记忆项目
 （只借想法，代码是自己写的；它们是 MIT/Apache 协议）：
@@ -48,11 +48,8 @@ TYPE_FOR_CATEGORY = {"preference": "preference", "life_change": "episodic", "ass
 
 
 def enabled() -> bool:
-    try:
-        import flags
-        return flags.on("VALUE_GATE")
-    except Exception:                                        # noqa: BLE001
-        return False
+    """Use the same evidence checks for every extraction."""
+    return True
 
 
 def reject(reason: str) -> str:

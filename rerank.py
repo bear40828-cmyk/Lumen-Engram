@@ -28,10 +28,10 @@ TIMEOUT_S = 8
 
 
 def _purpose() -> str:
-    """RERANK_FLASH 开了才走便宜档用途（llm.PURPOSE_MODEL_VARS['rerank_flash']）；默认关＝原来的 rerank。"""
+    """优先使用显式指定的轻量精排模型。"""
     try:
         import flags
-        return "rerank_flash" if flags.on("RERANK_FLASH") else "rerank"
+        return "rerank_flash" if flags.configured("RERANK_FLASH_MODEL") else "rerank"
     except Exception:                                        # noqa: BLE001
         return "rerank"
 MAX_CANDIDATES = 12

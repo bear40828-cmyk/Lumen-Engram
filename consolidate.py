@@ -176,17 +176,8 @@ def run(con, *, apply: bool) -> int:
 
 
 def main() -> int:
-    # 2026-10-28（任务二·步骤4）冻结：巩固只对「有 fact_key 且 ≥3 条独立支撑」的事实出手，
-    # 实际库里几乎没有够格的，跑了也是空转；而它一旦 --apply 就会往库里写 semantic 事实。
-    # 默认不跑（不连库、不写任何东西）。ENGRAM_CONSOLIDATE=1 恢复。代码原样保留。
-    import flags
-    if not flags.on("CONSOLIDATE"):
-        print("巩固已冻结（ENGRAM_CONSOLIDATE=1 才运行；见 flags.py），未做任何事。")
-        return 0
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--apply", action="store_true")
-    args = ap.parse_args()
-    return run(connect(), apply=args.apply)
+    print("旧版巩固已冻结，请使用切片蒸馏。")
+    return 0
 
 
 if __name__ == "__main__":

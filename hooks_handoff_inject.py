@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""SessionStart hook：开新窗口时，把「上个窗口的交接笔记」里最要紧的三段注入上下文（开关 ENGRAM_HANDOFF_INJECT，默认关）。
+"""SessionStart hook：开新窗口时，把「上个窗口的交接笔记」里最要紧的三段注入上下文（需单独注册）。
 
 数据来源：交接目录的**只读镜像**（缺省 <ENGRAM_HOME>/handoff-ro，可用 ENGRAM_HANDOFF_DIR 改）。不改镜像、不写任何东西。
 取哪一份：windows/index.md 里最新的一行指向的文件；读不到（没权限、文件没了）依次退回 windows/ 里文件名最新的、
@@ -147,9 +147,7 @@ def build(sec: dict[str, list[str]], last: str, max_chars: int) -> str:
 
 def run(stdin_text: str = "") -> str:
     """返回要注入的文本（空串＝什么都不注入）。"""
-    import flags
-    if not flags.on("HANDOFF_INJECT"):
-        return ""
+    # Only explicit registration of this hook or --handoff selects file handoff.
     try:
         data = json.loads(stdin_text) if stdin_text.strip() else {}
     except ValueError:

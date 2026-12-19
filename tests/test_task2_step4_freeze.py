@@ -77,11 +77,11 @@ class Frozen(unittest.TestCase):
         with mock.patch.dict(os.environ, OFF, clear=True):
             self.assertEqual(timeline.candidates(self.con, "tester", "一条测试用的事实", None), [])
             self.assertEqual(timeline.judge("n", "2026-01-01", [{"content": "o", "valid_from": ""}]),
-                             (None, "时间线判断已冻结"))
+                             (None, "未配置时间线模型"))
 
     def test_timeline_enabled_finds_candidates_path(self):
         from extract import timeline
-        with mock.patch.dict(os.environ, {**OFF, "ENGRAM_TIMELINE": "1"}, clear=True):
+        with mock.patch.dict(os.environ, {**OFF, "TIMELINE_MODEL": "fixture"}, clear=True):
             self.assertEqual(timeline.judge("n", "2026-01-01", []), (None, "没有沾边的旧事"))
             self.assertEqual(timeline.judge("n", "2026-01-01", [{"content": "o", "valid_from": ""}]),
                              (None, "没配模型"))

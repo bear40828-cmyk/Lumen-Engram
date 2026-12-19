@@ -339,8 +339,8 @@ class Rewrite(Base):
 
 class Misc(Base):
     def test_flags_default_off(self):
-        self.assertFalse(flags.on("RECALL_V2"))
-        self.assertFalse(flags.on("RECALL_REWRITE"))
+        self.assertNotIn("RECALL_V2", flags.DEFAULTS)
+        self.assertFalse(RF.rewrite_on())
 
     def test_clean_message(self):
         self.assertIsNone(RF.clean_message("【自主唤醒入口｜服务器任务，不是小测消息】读取 x"))
@@ -399,13 +399,13 @@ class HookV2(Base):
             hook.main()
         return out.getvalue()
 
-    def test_v2_injects_entity_fact_v1_router_unchanged(self):
+    def test_adaptive_injects_direct_entity_locally(self):
         self.fact("2026-09-21，小测梦到大女儿叫朵朵。")
         ENT.refresh(self.con, use_jieba=False)
         self.con.commit()
         out = self.run_hook("我还以为你不记得朵朵了", v2=True)
         self.assertIn("朵朵", out)
-        self.assertTrue(out.startswith("【记忆库·召回v2】"))
+        self.assertTrue(out.startswith("【记忆库·本地召回】"))
 
     def test_hybrid_scenario_triggers(self):
         self.fact("小测十年前看过一部人工智能与人类的爱情小说。")
@@ -413,7 +413,7 @@ class HookV2(Base):
         ENT.refresh(self.con, use_jieba=False)
         self.con.commit()
         out = self.run_hook("有一个AI与人恋爱的小说呢", v2="hybrid")
-        self.assertTrue(out.startswith("【记忆库·召回v2】") or out == "")
+        self.assertEqual(out, self.run_hook("有一个AI与人恋爱的小说呢", v2=False))
         import importlib.util
         root = Path(__file__).resolve().parent.parent
         spec = importlib.util.spec_from_file_location("hk", root / "hooks_engram_recall.py")
@@ -426,13 +426,13 @@ class HookV2(Base):
         out3 = self.run_hook("之前咱俩不也说要弄个小模型", v2="hybrid")
         self.assertNotIn("召回v2", out3)                       # 回忆口吻留旧路径
 
-    def test_hybrid_routes_by_direct_entity(self):
+    def test_retired_route_cannot_override_adaptive(self):
         self.fact("2026-09-21，小测梦到大女儿叫朵朵。")
         self.fact("小测喜欢喝珍珠豆浆。")
         ENT.refresh(self.con, use_jieba=False)
         self.con.commit()
         out = self.run_hook("我还以为你不记得朵朵了", v2="hybrid")
-        self.assertTrue(out.startswith("【记忆库·召回v2】"))
+        self.assertTrue(out.startswith("【记忆库·本地召回】"))
         out2 = self.run_hook("我喜欢喝什么豆浆", v2="hybrid")
         self.assertNotIn("召回v2", out2)                      # 无专名 → 旧路径
         self.assertEqual(out2, self.run_hook("我喜欢喝什么豆浆", v2=False))

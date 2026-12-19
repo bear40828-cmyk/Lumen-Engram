@@ -177,18 +177,18 @@ class Cli(Base):
             rc = SA.main(argv)
         return rc, buf.getvalue()
 
-    def test_flag_off_does_nothing_and_flag_on_runs(self):
+    def test_explicit_offline_copy_required(self):
         f = self.fact(ORIG)
         pf = Path(self.dir.name) / "p.json"
         pf.write_text(json.dumps([self.prop(f, 1)]), encoding="utf-8")
         db = str(Path(self.dir.name) / "t.db")
         rc, out = self.run_main(["--db", db, "--proposals", str(pf), "--ids", "1", "--apply"], {})
-        self.assertIn("已关闭", out)
+        self.assertIn("--offline-copy", out)
         self.assertEqual(self.con.execute("SELECT COUNT(*) FROM atomic_split_batch").fetchone()[0], 0)
-        rc, out = self.run_main(["--db", db, "--proposals", str(pf), "--ids", "1", "--batch", "bx", "--apply"], {"ENGRAM_ATOMIC_SPLIT": "1"})
+        rc, out = self.run_main(["--db", db, "--proposals", str(pf), "--ids", "1", "--batch", "bx", "--apply","--offline-copy"], {})
         self.assertIn('"new_facts": 3', out)
         self.assertEqual(self.con.execute("SELECT COUNT(*) FROM atomic_split_batch WHERE batch_id='bx'").fetchone()[0], 3)
-        rc, out = self.run_main(["--db", db, "--rollback", "bx", "--apply"], {"ENGRAM_ATOMIC_SPLIT": "1"})
+        rc, out = self.run_main(["--db", db, "--rollback", "bx", "--apply","--offline-copy"], {})
         self.assertIn('"invalidated": 3', out)
 
 

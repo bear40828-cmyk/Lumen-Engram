@@ -189,26 +189,16 @@ def main() -> int:
     ap.add_argument("files", nargs="*", type=Path)
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--since", help="只要这天及以后的（按 channel 时间戳，YYYY-MM-DD）")
-    ap.add_argument("--promote-claude", action="store_true",
-                    help="恢复旧行为：助手自己的回复也直接晋升成 fact（默认只存证据，走 LLM 蒸馏）")
     args = ap.parse_args()
 
     files = args.files or sorted(PROJ.glob("*.jsonl"))
-    import flags
-    raw_only = flags.on("RAW_ONLY")
     con = connect()
     tally: dict[str, int] = {}
-    reasons: dict[str, int] = {}
-
     for path in files:
         for line_no, actor, body, ts in harvest(path):
             when_utc, when_cn = beijing(ts) if ts else (None, "")
             if args.since and when_utc and when_utc[:10] < args.since:
                 continue
-
-            who = WHO.get(actor, actor)
-            head = f"{who}（{when_cn}）：" if when_cn else f"{who}："
-            content = head + body.replace("\n", " ")
 
             if args.dry_run:
                 tally[actor] = tally.get(actor, 0) + 1
@@ -221,51 +211,17 @@ def main() -> int:
 
             record_tier(con, ev_id, "primary", f"{path}:L{line_no}")
 
-            # 任务三 RAW_ONLY：所有说话人一视同仁，只存证据（evidence + tier 上面已写），不进 facts。
-            if raw_only:
-                tally["_raw_only"] = tally.get("_raw_only", 0) + 1
-                continue
-            # 助手侧：只留证据，不直接晋升（交给 from_evidence 蒸馏）。
-            if actor == "claude" and not args.promote_claude:
-                tally["_claude_evidence_only"] = tally.get("_claude_evidence_only", 0) + 1
-                continue
-
-            # 防回声审计（task2-08）：subject = actor（证据说话人本人）；unified.decide 拦 LLM 越权 subject，
-            # store.promote 按库里证据兜底。助手侧默认只存证据（上面 continue）。
-            # gate + classify + keys：默认逐字走原三套规则；ENGRAM_UNIFIED_GATE=1 时一次 LLM 调用，失败退回规则
-            v = unified.decide(con, subject=actor, content=content,
-                               evidence_rows=[{"verification_status": "verified"}])
-            if not v.promote:
-                tally["_gate_no"] = tally.get("_gate_no", 0) + 1
-                reasons[v.reason] = reasons.get(v.reason, 0) + 1
-                continue
-
-            fact_id = promote(con, subject=v.subject, fact_type=v.fact_type, content=content,
-                              evidence_ids=[ev_id], valid_from=when_utc,
-                              importance=v.importance, confidence=v.confidence)
-            if fact_id is not None:
-                record_class(con, fact_id, v.fact_type, v.type_conf, v.type_why)
-                if v.fact_key:
-                    record_key(con, fact_id, v.fact_key, v.value, v.polarity, v.eligible)
-            key = "_dup" if fact_id is None else actor
-            tally[key] = tally.get(key, 0) + 1
+            tally[actor] = tally.get(actor, 0) + 1
 
     if not args.dry_run:
         con.commit()
 
+    con.close()
     print("入库：")
     for k in sorted(tally, key=lambda k: -tally[k]):
         if k.startswith("_"):
             continue
         print(f"  {WHO.get(k, k):<10} {tally[k]:>6} 条")
-    print(f"  门控拒 {tally.get('_gate_no', 0)}，重复 {tally.get('_dup', 0)}，"
-          f"{persona.N_CLAUDE}侧只存证据 {tally.get('_claude_evidence_only', 0)}，RAW_ONLY 只存证据 {tally.get('_raw_only', 0)}")
-    if reasons:
-        print("门控拒的理由：")
-        for r, n in sorted(reasons.items(), key=lambda kv: -kv[1]):
-            print(f"  {n:>5}  {r}")
-    if not args.dry_run:
-        print("库：", stats(con))
     return 0
 
 

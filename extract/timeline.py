@@ -86,12 +86,6 @@ def near_duplicate(a: str, b: str) -> bool:
 
 def candidates(con, subject: str, content: str, before: str | None) -> list[dict]:
     """同 subject、活着、抽取器产出、发生在新事之前的，按关键词找几条沾边的。"""
-    # 2026-10-28（任务二·步骤4）冻结：9/23 试过入库时自动封旧事，判得不准就停了（--no-timeline），
-    # 新旧冲突交给召回时的 newer.py。入口默认关；ENGRAM_TIMELINE=1 恢复（顶替还要走 store.supersede，
-    # 所以同时需要 ENGRAM_INVALIDATE_CHAIN=1）。代码原样保留。
-    import flags
-    if not flags.on("TIMELINE"):
-        return []
     terms = [t for t in keywords(content, k=4) if len(t) >= 2]
     seen, out = set(), []
     for t in terms:
@@ -126,15 +120,14 @@ def candidates(con, subject: str, content: str, before: str | None) -> list[dict
 
 
 def _confirm_on() -> bool:
-    """第二遍复核开关：ENGRAM_TIMELINE_CONFIRM=1（flags 登记过）。"""
     import flags
-    return flags.on("TIMELINE_CONFIRM")
+    return flags.configured("TIMELINE_CONFIRM_MODEL")
 
 
 KINDS_OK = ("state", "opinion", "plan")      # 旧事只有这三类才可能被顶（过去发生过的事件永远不会变假，BeliefMem 的 D2）
 
 
-def _classify(new: str, new_when: str, olds: list[dict], *, purpose: str = "extract") -> dict:
+def _classify(new: str, new_when: str, olds: list[dict], *, purpose: str = "timeline") -> dict:
     text = chat([
         {"role": "system", "content": "你只输出合法 JSON。"},
         {"role": "user", "content": PROMPT.format(
@@ -169,13 +162,13 @@ def judge(new: str, new_when: str, olds: list[dict]) -> tuple[int | None, str]:
     2026-10-29 重写（见 TALK 的「新事顶旧事」调研）：不再问「有没有顶掉」，而是给每条旧事分类
     {enriches 补充/进展, duplicate, different, updates}（BeliefMem 的 EXP/DUP/CON/REV 优先级 + Graphiti
     「进展不是矛盾」），再由代码卡：只认 updates、旧事必须是 状态/看法/计划（不能是已发生的事件）、必须说得出共同问题。
-    第二遍（级联，ENGRAM_TIMELINE_CONFIRM=1）：命中的这一对再交给 TIMELINE_CONFIRM_MODEL
-    （没配就退回 EXTRACT_MODEL）用同一套标准重判，两遍都说 updates 才算。"""
-    import flags
-    if not flags.on("TIMELINE"):
-        return (None, "时间线判断已冻结")
+    第二遍（仅显式配置复核模型时）：命中的这一对再交给 TIMELINE_CONFIRM_MODEL
+    用同一套标准重判，两遍都说 updates 才算。"""
     if not olds:
         return None, "没有沾边的旧事"
+    import flags
+    if not flags.configured("TIMELINE_MODEL"):
+        return None, "未配置时间线模型"
     try:
         hits = _updates(_classify(new, new_when, olds), olds)
         if not hits:

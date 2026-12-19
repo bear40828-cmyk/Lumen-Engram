@@ -173,11 +173,10 @@ def supersede(con, old_ext_id: str, *, content, expect_version=None, valid_from=
     """
     # 2026-10-28（任务二·步骤4）冻结：取代/作废这条写入链全仓没有产出过结果（见
     # tests 里「supersede/invalidate 无调用方」那条已知缺陷）。新旧冲突改由召回时的 newer.py 处理，不改库。
-    # 默认抛 FrozenError、不动库；ENGRAM_INVALIDATE_CHAIN=1 恢复。
+    # 默认抛 FrozenError、不动库。
     # 2026-10-29：自动判新旧取代的准确率只有 29–59%，管线里不再有任何调用方会封旧事（改成 stale.py 的
-    # 「可能过时」软标记）。这条硬取代只留给手工、明说 hard=True 的场合；开关和 hard 缺一不可。
-    from flags import FrozenError, require
-    require("INVALIDATE_CHAIN", "store.supersede")
+    # 「可能过时」软标记）。这条硬取代只留给手工、明说 hard=True 的场合。
+    from flags import FrozenError
     if not hard:
         raise FrozenError("store.supersede 已降级：自动管线只做「可能过时」软标记（stale.py）；手工硬取代要显式 hard=True")
     old = con.execute("SELECT * FROM facts WHERE ext_id=?", (old_ext_id,)).fetchone()
@@ -194,8 +193,7 @@ def invalidate(con, ext_id: str, *, reason: str, actor: str = "claude",
                expect_version=None, hard: bool = False) -> None:
     """抽错了。不删，标 invalid，并在表态层留一条不认。"""
     # 冻结，同 supersede（任务二·步骤4）。
-    from flags import FrozenError, require
-    require("INVALIDATE_CHAIN", "store.invalidate")
+    from flags import FrozenError
     if not hard:
         raise FrozenError("store.invalidate 已降级：只留给手工、显式 hard=True 的场合")
     row = con.execute("SELECT id FROM facts WHERE ext_id=?", (ext_id,)).fetchone()

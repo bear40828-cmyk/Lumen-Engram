@@ -154,7 +154,7 @@ class QuoteNormalization(unittest.TestCase):
             self.assertIsNotNone(ok, why)
         with mock.patch.dict(os.environ, {"ENGRAM_VALUE_GATE": "0"}):
             ok, why = FE.check(self.fact("重新定义成“试一试”，等于否定了你的付出。这条我道歉"), self.chunk(ev))
-            self.assertIsNone(ok)                                                             # 闸关：一字不差
+            self.assertIsNotNone(ok,why)
 
     def test_fullwidth_halfwidth_punct_and_case(self):
         ev = "好的,我记住了!以后换模型先看价格再动.Chess我也删了"
@@ -215,13 +215,14 @@ class ThinkingText(unittest.TestCase):
             ok, why = FE.check({**f, "quote": "聊了这么久一份周报都没发，以后我会主动发"}, chunk)
             self.assertIsNotNone(ok, why)                                                     # 同一行里的中文回复照样能当引文
 
-    def test_off_means_old_behavior(self):
+    def test_old_switch_cannot_enable_thinking_extraction(self):
         text = "助理甲（2026-10-01 10:00）：" + self.EN
         chunk = [{"id": 1, "source_actor": "claude", "occurred_at": "2026-10-01T00:00:00Z", "path": "p", "line": "L1", "content": text}]
         f = {"keep": True, "subject": "claude", "type": "procedural", "content": "助理甲会先查历史再回答", "quote": "Let me check the history first", "src": 0}
         with mock.patch.dict(os.environ, {"ENGRAM_VALUE_GATE": "0"}):
             ok, why = FE.check(f, chunk)
-            self.assertIsNotNone(ok, why)
+            self.assertIsNone(ok)
+            self.assertIn("thinking-text",why)
 
 
 class UnionRecall(unittest.TestCase):
@@ -286,27 +287,16 @@ class UnionRecall(unittest.TestCase):
         self.assertEqual([bool(ok) for ok, _ in res], [False, False, True], [w for _, w in res])
         self.assertEqual(res[2][0]["category"], "commitment")
 
-    def test_union_flag_default_off_and_gate_off_unchanged(self):
-        self.assertFalse(flags.DEFAULTS["VALUE_GATE_UNION"])
-        os.environ.pop("ENGRAM_VALUE_GATE_UNION", None)
-        self.assertFalse(FE.union_on())
-        with mock.patch.dict(os.environ, {"ENGRAM_VALUE_GATE": "0", "ENGRAM_VALUE_GATE_UNION": "1"}):
-            self.assertFalse(FE.union_on())                                                    # 闸没开，补偿也不开
-            res = FE.gate_pass([self.new(4, "我喜欢吃草莓味的冰淇淋", "小测喜欢吃草莓味的冰淇淋")] * 5, self.CHUNK)
-            self.assertEqual(sum(1 for ok, _ in res if ok), 5)                                 # 关闸：没有封顶/去重，一字不差
+    def test_legacy_union_cannot_add_a_second_model_call(self):
+        with mock.patch.dict(os.environ, {"ENGRAM_VALUE_GATE_UNION":"1"}), \
+                mock.patch.object(FE,"chat",return_value='{"facts":[]}') as m:
+            self.assertEqual(FE.call_model("原话"),[])
+            m.assert_called_once()
 
-    def test_call_model_old_tags_and_survives_failure(self):
-        with mock.patch.dict(os.environ, {"ENGRAM_VALUE_GATE": "1", "ENGRAM_VALUE_GATE_UNION": "1"}):
-            with mock.patch.object(FE, "chat", return_value=json.dumps({"facts": [{"subject": "tester", "content": "x"}]})) as m:
-                got = FE.call_model_old("原话")
-                self.assertEqual(got, [{"subject": "tester", "content": "x", "_old": True}])
-                self.assertIn("过一个月还可能想得起来", m.call_args[0][0][1]["content"])      # 旧提示词
-            with mock.patch.object(FE, "chat", side_effect=RuntimeError("boom")):
-                self.assertEqual(FE.call_model_old("原话"), [])
-        with mock.patch.dict(os.environ, {"ENGRAM_VALUE_GATE": "1", "ENGRAM_VALUE_GATE_UNION": "0"}):
-            with mock.patch.object(FE, "chat") as m:
-                self.assertEqual(FE.call_model_old("原话"), [])
-                m.assert_not_called()
+    def test_retired_flag_cannot_disable_dedup(self):
+        with mock.patch.dict(os.environ, {"ENGRAM_VALUE_GATE":"0"}):
+            res = FE.gate_pass([self.new(4,"我喜欢吃草莓味的冰淇淋","小测喜欢吃草莓味的冰淇淋")]*5,self.CHUNK)
+            self.assertEqual(sum(1 for ok,_ in res if ok),1)
 
     def test_is_priority(self):
         self.assertTrue(VG.is_priority("tester", "decision", "小测定下规矩：助理甲不要催她背单词", "tester"))
@@ -346,7 +336,7 @@ class PromptTweaks(unittest.TestCase):
 
     def test_off_prompt_untouched(self):
         with mock.patch.dict(os.environ, {"ENGRAM_VALUE_GATE": "0"}):
-            self.assertEqual(FE.build_prompt("X"), FE.PROMPT.format(chunk="X"))
+            self.assertIn("预计会拒绝",FE.build_prompt("X"))
 
 
 if __name__ == "__main__":

@@ -144,7 +144,7 @@ class PromoteGuard(Base):
         callers = set()
         for path in list(ROOT.glob("*.py")) + list((ROOT / "extract").glob("*.py")):
             if "promote(" in path.read_text(encoding="utf-8") and path.name != "echo.py":
-                callers.add(str(path.relative_to(ROOT)))
+                callers.add(path.relative_to(ROOT).as_posix())
         audited = {"store/store.py", "consolidate.py", "corrections.py", "distill_self.py", "ingest.py",
                    "ingest_mailbox.py", "unified.py", "extract/from_channel.py", "extract/from_evidence.py",
                    # 任务三：新增的两个入口，防回声/数字校验由 tests/test_ingest_slim.py 逐条覆盖
@@ -165,7 +165,7 @@ class UnifiedGate(Base):
                                evidence_rows=[{"verification_status": "verified"}])
         self.assertEqual(u.subject, "claude")
         self.assertEqual(u.source, "rules")
-        self.assertIn("防回声", u.reason)
+        self.assertFalse(u.promote)
 
     def test_llm_may_choose_us_and_self(self):
         content = "助理甲（2026-10-01 10:00）：我和小测说好了周末一起整理相册，这是约定"
@@ -179,7 +179,7 @@ class UnifiedGate(Base):
             with mock.patch.dict(os.environ, {**ENV, "ENGRAM_UNIFIED_GATE": "1"}, clear=True), \
                     mock.patch.object(llm, "chat", mock.Mock(return_value=reply)):
                 u = unified.decide(self.con, subject="claude", content=content, evidence_rows=rows)
-            self.assertEqual((u.source, u.subject), want, (subj, len(rows)))
+            self.assertEqual((u.source, u.subject, u.promote), ("rules","claude",False))
 
 
 # ───────────────────────── 召回 ─────────────────────────
@@ -306,7 +306,7 @@ class HookInjection(Base):
         import rerank
         seen = {}
 
-        def fake_judge(query, cands):
+        def fake_judge(query, cands, **kwargs):
             seen["cands"] = list(cands)
             return {"need": True, "scores": scores(cands)}
 
@@ -330,10 +330,10 @@ class HookInjection(Base):
         self.assertTrue(any(c.startswith("〔转述·来自助理甲〕") for c in cands), cands)
         self.assertEqual(sum(1 for c in cands if c.startswith("〔转述")), 1)
         pieces = [ln for ln in text.splitlines() if ln.startswith("· [")]
-        self.assertEqual(len(pieces), 2, text)
+        self.assertEqual(len(pieces), 1, text)
         self.assertNotIn("〔转述", pieces[0])                      # 本人的在前、不带标
-        self.assertIn("〔转述·来自助理甲〕", pieces[1])
-        self.assertIn("〔转述〕＝别人转述的话", text)
+        self.assertNotIn("〔转述·来自助理甲〕", text)
+        self.assertIn("自己说", text)
 
     def test_rerank_order_downweights_equal_scores(self):
         mkfact(self.con, "tester", "星光湖转述版本小测想去看脚印会亮的海", ["claude"], importance=0.95)
@@ -341,7 +341,7 @@ class HookInjection(Base):
         # 精排对转述打 10、对本人打 8：转述 10/3≈3.3 < 8，本人排前；阈值仍按原分，转述 10 分照样能进
         text, cands = self.run_hook(lambda cands: [10 if c.startswith("〔转述") else 8 for c in cands])
         pieces = [ln for ln in text.splitlines() if ln.startswith("· [")]
-        self.assertEqual(len(pieces), 2, text)
+        self.assertEqual(len(pieces), 1, text)
         self.assertNotIn("〔转述", pieces[0])
 
 

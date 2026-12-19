@@ -41,13 +41,14 @@ class HookContextRouter(unittest.TestCase):
                     "工作台的下拉和测试信箱入口已经接上了。"}]},
             },
         ]
-        with tempfile.NamedTemporaryFile("w", encoding="utf-8") as fh:
-            for row in entries:
-                fh.write(json.dumps(row, ensure_ascii=False) + "\n")
-            fh.flush()
+        # Close the writer before the hook reopens the transcript on Windows.
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "session.jsonl"
+            path.write_text("".join(json.dumps(row, ensure_ascii=False) + "\n" for row in entries),
+                            encoding="utf-8")
             data = {
                 "prompt": '<channel image_path="/tmp/workbench.jpg">做好了</channel>',
-                "transcript_path": fh.name,
+                "transcript_path": str(path),
             }
             query, used = hook.contextual_query(data, "做好了")
         self.assertTrue(used)

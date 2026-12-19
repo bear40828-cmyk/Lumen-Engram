@@ -1,14 +1,13 @@
 #!/usr/bin/env python3
 """Lumen Engram · 召回回放（只读副本上跑；不连模型除非 --llm prod）
 
-把最近 N 句她的真实消息，各自原样喂给钩子（in-process），旧路径 vs 召回改造路径（ENGRAM_RECALL_V2=1）各一遍，
-记下每句注入了哪几条。用来看「误注入有没有变多」。
+在副本上回放当前分级召回，逐条记录输出。默认仅离线回放。
 
     python3 replay_recall.py --db /path/COPY.db -n 100 --out replay.json          # 精排不可用的确定性对照（零成本）
     python3 replay_recall.py --db /path/COPY.db -n 100 --llm prod --out replay.json  # 真精排（花钱！要先报预算）
 
 安全：只许在**副本**上跑（会写遥测表）；--db 指向 engram.db 同名文件会拒绝。精排默认关（--llm none → 精排返回 None，
-走关键词闸退路）；--embed MODULE:FUNC 可以换嵌入函数（比如离线 bge-m3），缺省用 vectors.embed（要 Cloudflare 凭据）。
+走关键词闸退路）；--embed MODULE:FUNC 可以换嵌入函数（比如离线 bge-m3），仅 --llm prod 默认使用在线向量。
 """
 from __future__ import annotations
 
@@ -78,8 +77,6 @@ def main() -> int:
     ap.add_argument("--out", default="replay.json")
     ap.add_argument("--llm", choices=["none", "prod"], default="none")
     ap.add_argument("--embed", help="MODULE:FUNC，替换 vectors.embed（离线嵌入）")
-    ap.add_argument("--new-mode", default="1", help="新路径的 ENGRAM_RECALL_V2 取值（1 或 hybrid）")
-    ap.add_argument("--rewrite", action="store_true", help="新路径同时开查询改写（--llm prod 才有意义）")
     a = ap.parse_args()
     if Path(a.db).name == "engram.db":
         print("拒绝：只许在副本上回放"); return 2
@@ -87,6 +84,10 @@ def main() -> int:
     import store.store as S
     S.connect.__defaults__ = (a.db,)
     import vectors
+    if a.llm == "none":
+        import recall_flow
+        recall_flow.rewrite_on = lambda: False
+        vectors.embed = lambda *args, **kwargs: None
     if a.embed:
         mod, fn = a.embed.split(":")
         vectors.embed = getattr(importlib.import_module(mod), fn)
@@ -104,16 +105,11 @@ def main() -> int:
     res = []
     for i, m in enumerate(msgs, 1):
         row = {"id": m["id"], "text": m["text"], "context": m["context"][-2:]}
-        for tag, v2 in (("old", "0"), ("new", a.new_mode)):
-            os.environ["ENGRAM_RECALL_V2"] = v2
-            os.environ["ENGRAM_RECALL_REWRITE"] = "1" if (v2 != "0" and a.rewrite) else "0"
-            out = run_hook(hook, m["text"], m["context"])
-            row[tag] = out.strip()
+        row["adaptive"] = run_hook(hook,m["text"],m["context"]).strip()
         res.append(row)
-        print(f"{i:3d}/{len(msgs)} old={'注' if row['old'] else '—'} new={'注' if row['new'] else '—'} | {m['text'][:30]}", file=sys.stderr)
     Path(a.out).write_text(json.dumps(res, ensure_ascii=False, indent=1), encoding="utf-8")
     inj = lambda k: sum(1 for r in res if r[k] and r[k].startswith("【记忆库·"))
-    print(json.dumps({"messages": len(res), "old_injected": inj("old"), "new_injected": inj("new")}, ensure_ascii=False))
+    print(json.dumps({"messages": len(res), "adaptive_injected": inj("adaptive")}, ensure_ascii=False))
     return 0
 
 

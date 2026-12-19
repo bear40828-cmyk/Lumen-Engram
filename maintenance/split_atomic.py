@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Lumen Engram · 旧事实拆原子（任务四·步骤5，2026-10-29，开关 ENGRAM_ATOMIC_SPLIT，默认关）
+"""Lumen Engram · 旧事实拆原子（任务四·步骤5，2026-10-29，仅限明确指定的副本）
 
 问题：早期规则管线和每日摘要灌库留下的事实，常常一条里塞了好几件事（「今天改完了路由；她喜欢粉色；以后不许用 Markdown」）。
 粒度太粗，后面的取代、冲突、归纳、精确召回都不准。新的蒸馏已经按「一条一件事」抽（quote 逐字核对），
@@ -343,8 +343,8 @@ def rollback_batch(con, batch_id: str, *, apply: bool = False) -> dict:
 
 
 def main(argv=None) -> int:
-    import flags
     ap = argparse.ArgumentParser()
+    ap.add_argument("--offline-copy", action="store_true")
     ap.add_argument("--db", required=True, help="必须显式给；不要指向正式库")
     ap.add_argument("--apply", action="store_true")
     ap.add_argument("--limit", type=int, default=20)
@@ -354,27 +354,28 @@ def main(argv=None) -> int:
     ap.add_argument("--batch", help="批号（缺省自动生成）")
     ap.add_argument("--rollback", metavar="BATCH", help="整批撤回这个批号写的新事实（要 --apply 才真改）")
     args = ap.parse_args(argv)
-    if not flags.on("ATOMIC_SPLIT"):
-        print("拆原子已关闭（ENGRAM_ATOMIC_SPLIT=1 才运行；见 flags.py），未做任何事。")
+    if not args.offline_copy:
+        print("拆分仅限副本。确认数据库为独立副本后传 --offline-copy。")
         return 0
     from store.store import connect
-    con = connect(args.db)
-    if args.rollback:
-        st = rollback_batch(con, args.rollback, apply=args.apply)
-        print(("撤回：" if args.apply else "干看撤回：") + json.dumps(st, ensure_ascii=False))
+    from contextlib import closing
+    with closing(connect(args.db)) as con:
+        if args.rollback:
+            st = rollback_batch(con, args.rollback, apply=args.apply)
+            print(("撤回：" if args.apply else "干看撤回：") + json.dumps(st, ensure_ascii=False))
+            return 0
+        if args.proposals:
+            if not args.ids:
+                ap.error("--proposals 要配 --ids")
+            import time
+            batch = args.batch or time.strftime("split-%Y%m%d-%H%M%S")
+            ids = [int(x) for x in args.ids.split(",") if x.strip()]
+            st = apply_proposals(con, load_proposals(args.proposals), ids, apply=args.apply, batch_id=batch)
+            print(("按名单写库：" if args.apply else "按名单干看（没写库）：") + json.dumps(st, ensure_ascii=False))
+            return 0
+        st = run(con, apply=args.apply, limit=args.limit, show=args.show)
+        print(("写库：" if args.apply else "干看（没调模型、没写库）：") + json.dumps(st, ensure_ascii=False))
         return 0
-    if args.proposals:
-        if not args.ids:
-            ap.error("--proposals 要配 --ids")
-        import time
-        batch = args.batch or time.strftime("split-%Y%m%d-%H%M%S")
-        ids = [int(x) for x in args.ids.split(",") if x.strip()]
-        st = apply_proposals(con, load_proposals(args.proposals), ids, apply=args.apply, batch_id=batch)
-        print(("按名单写库：" if args.apply else "按名单干看（没写库）：") + json.dumps(st, ensure_ascii=False))
-        return 0
-    st = run(con, apply=args.apply, limit=args.limit, show=args.show)
-    print(("写库：" if args.apply else "干看（没调模型、没写库）：") + json.dumps(st, ensure_ascii=False))
-    return 0
 
 
 if __name__ == "__main__":

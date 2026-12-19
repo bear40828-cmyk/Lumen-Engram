@@ -27,11 +27,6 @@ import persona  # noqa: E402
 STALE_WEIGHT = 0.5      # 召回排序倍率：只排后，不丢
 
 
-def enabled() -> bool:
-    import flags
-    return flags.on("INVALIDATE_CHAIN")
-
-
 def _row(con, ext_id: str):
     return con.execute(
         "SELECT f.*, COALESCE(f.valid_from, f.created_at) AS _when, m.fact_key AS _key, m.value AS _val,"
@@ -73,9 +68,7 @@ def check(con, old_ext: str, new_ext: str, slot: str | None = None) -> tuple[boo
 
 def mark(con, old_ext: str, new_ext: str, *, slot: str | None = None, reason: str = "",
          judged_by: str = "llm") -> int | None:
-    """写一行「可能过时」。开关没开、闸不过都返回 None（什么都不写）。不 commit（跟着调用方的事务）。"""
-    if not enabled():
-        return None
+    """写一行「可能过时」。闸不过都返回 None（什么都不写）。不 commit（跟着调用方的事务）。"""
     ok, _why = check(con, old_ext, new_ext, slot)
     if not ok:
         return None
@@ -92,7 +85,7 @@ def marks_for(con, ext_ids) -> dict[str, dict]:
     """{旧事 ext_id: {ext_id, content, valid_from, slot}}（较新那条；一条旧事被多条标过时只取最新的一条）。
     开关没开 / 没有表 / 出错都当没有。读时再验一遍：旧的若后来被 confirm / 钉住，标记失效。"""
     ids = [i for i in ext_ids or () if i]
-    if not ids or not enabled():
+    if not ids:
         return {}
     try:
         q = ",".join("?" * len(ids))

@@ -181,13 +181,12 @@ python import_records.py --source jsonl chat.jsonl --assistant-actor gpt --db tr
 python -c "from pathlib import Path; import shutil; [shutil.copyfile(f+'.example',f) for f in ('.env','persona.env') if not Path(f).exists()]"
 ```
 
-示例文件打开了多项可选功能。第一次只想试蒸馏，也可以直接新建 `.env`，只写下面几项。把示意地址和模型名替换成服务商提供的实际值，主路由填写完整的 Chat Completions 地址。
+示例文件默认关闭采集、Dreaming 和助手写入。第一次只想试蒸馏，也可以直接新建 `.env`，只写下面几项。把示意地址和模型名替换成服务商提供的实际值，主路由填写完整的 Chat Completions 地址。
 
 ```dotenv
 DIGEST_BASE_URL=https://api.example.com/v1/chat/completions
 DIGEST_API_KEY=your-local-key
 EXTRACT_MODEL=your-json-model
-ENGRAM_RECALL_V2=0
 ```
 
 `EXTRACT_MODEL` 只指定抽取用途。填写 `DIGEST_MODEL` 后，未单独指定模型的其他用途也可能使用它。可用仅输出布尔值的命令确认路由配置是否齐全，这一步不发请求，也不验证余额和模型权限。
@@ -200,9 +199,9 @@ python -c "import llm; print(bool(llm.routes_for('extract')))"
 
 | 操作 | 可能发送的内容 | 配置位置 |
 |---|---|---|
-| 聊天蒸馏、新旧比对 | 待处理消息、候选事实和相关旧记录 | `EXTRACT_MODEL`、`TIMELINE_CONFIRM_MODEL` |
+| 聊天蒸馏、新旧比对 | 待处理消息、候选事实和相关旧记录 | TIMELINE_MODEL、`EXTRACT_MODEL`、`TIMELINE_CONFIRM_MODEL` |
 | 问句改写、聊天模型精排 | 查询、部分近期对话和备选记忆 | `REWRITE_MODEL`、`RERANK_MODEL`、`RERANK_FLASH_MODEL` |
-| 新版交叉编码器精排 | 查询及候选文本 | `XRERANK_URL`、`XRERANK_API_KEY`、`XRERANK_MODEL` |
+| 交叉编码器评测 | 查询及候选文本 | `XRERANK_URL`、`XRERANK_API_KEY`、`XRERANK_MODEL` |
 | 向量检索 | 建索引的文本或检索词 | `CF_ACCOUNT_ID`、`CF_API_TOKEN` |
 | 跨窗口补写、夜间归纳 | 选取的历史对话或相近记忆 | `HANDOFF_MODEL`、`CLUSTER_MODEL` |
 
@@ -253,7 +252,9 @@ python -m extract.distill_slice --db trial.db --audit
 
 ## 接入客户端
 
-**自动召回和聊天采集分开配置。** 注册钩子后，客户端可以在回答前查库。仅有这个动作不会持续把 Codex 或 DSH 的新聊天收进库里。写入来自导入、支持的会话采集器或明确的记忆工具。
+**自动召回和聊天采集分开配置。** 注册钩子后，客户端可以在回答前查库。要记住接下来的对话，在「功能设置 → 客户端与模型」选定客户端，再到「日常设置」开启自动采集。Codex 读取当前 JSONL，DSH 原生插件读取当前 v4 压缩会话，需要给插件所用的 Python 安装 `zstandard`。每个助手用独立的安装目录与数据库。
+
+采集时在本地提取明确的偏好和决定，助手回复仅作证据。开启自动召回后，新窗口先读取近期记忆。没有摘要时可读取同一身份和工作目录下上个窗口的摘录，最多四条、1200 字、14 天内。详见[客户端接入指南](integrations/HOOKS.md)。
 
 ### Codex 桌面与本地 CLI
 
@@ -300,57 +301,28 @@ python integrations/setup_hooks.py codex --workspace . --trace --apply
 
 ## 功能设置
 
-Windows 双击 [功能设置.cmd](功能设置.cmd)，或运行 `python settings_panel.py`。面板显示每项的当前值和来源。编辑后点「保存修改」只写入改动项，点「重新载入」可放弃未保存的改动。文件在编辑期间被其他程序修改时，面板会提示重新载入，避免覆盖对方的改动。
+Windows 双击 [功能设置.cmd](功能设置.cmd)，也可运行 python settings_panel.py。日常设置只保留四项。
 
-### 只想暂时关掉自动召回
-
-双击 [召回开关.cmd](召回开关.cmd)，或点击功能设置右上角的「独立召回开关」。命令行也能做同样的事。
-
-```sh
-python recall_switch.py status
-python recall_switch.py off
-python recall_switch.py on
-```
-
-总开关默认开启。关闭会在这份安装目录创建 `.lumen-hooks/recall.disabled`，从下一条消息起跳过逐条自动检索和注入，重启后保留。开场交接、夜间快照、手动查询、导入和蒸馏继续独立运行。已经进入当前上下文的内容不会撤回。
-
-### 召回路径怎么选
-
-| `ENGRAM_RECALL_V2` | 何时走新路径 | 适合的场景 |
+| 项目 | 作用 | 新安装默认 |
 |---|---|---|
-| `0` 或未设置 | 使用原有规则路由，路由放行后再找候选 | 刚开始接入，先检查哪些消息触发召回 |
-| `hybrid` | 命中直通专名或特定作品询问时切换，其他消息走旧路径 | 需要增强特定主题的检索，又希望保留日常路由 |
-| `1` | 通过前置检查的消息走新版检索和交叉编码器精排 | 已验证精排服务可用，且能接受调用成本 |
+| 自动采集 | 保存所选客户端的新对话并在本地提取候选 | 关 |
+| 自动召回 | 新窗口读取近期摘要或交接摘录，后续消息按需查库 | 开 |
+| Dreaming | 后台整理本客户端近期用户原话，用于跨窗口延续近况 | 关 |
+| 助手主动写入 | 允许本地 MCP 助手写入待核记忆，远程服务独立授权 | 关 |
 
-**设为 `0` 仍然会召回。** 选路径和关闭钩子是两个动作。钩子还会结合输入类型、称呼与实体、相关性、最近是否注入过同一条记忆来决定最终输出。现有实现通常最多注入两条，重复注入冷却常量为 30 分钟。一次未命中不能证明记忆被删除。
+**关闭召回不会停止采集或后台整理。** [召回开关.cmd](召回开关.cmd) 与日常设置共用本安装的 .lumen-hooks/recall.disabled。命令行可用 python recall_switch.py status、on 或 off。关闭后不撤销已发给模型的上下文，手动查询及显式注册的文件交接和夜间快照仍独立运行。
 
-### 面板里的 19 项配置
+### 客户端与模型
 
-表里省略了变量前缀 `ENGRAM_`。例如 `RAW_ONLY` 在文件中写成 `ENGRAM_RAW_ONLY=1`。以下 **示例值** 来自 [.env.example](.env.example)，只在复制模板后生效。[flags.py](flags.py) 中 19 项的代码默认值均为关。环境变量优先于配置文件，受环境变量控制的项目在面板中只读。文件路径优先使用进程指定的 `ENGRAM_ENV_FILE`，其次查 `persona.env` 中的同名项，最后读当前目录的 `.env`。
+先选 Codex 或 DSH。每份安装只采集一个客户端，切换客户端不会更换数据库。不同助手应使用独立安装目录。配置项为 ENGRAM_CLIENT、ENGRAM_AUTO_COLLECT、ENGRAM_DREAMING 和 ENGRAM_SELF_REMEMBER，进程环境变量优先。保存时会移除旧版算法开关，保留密钥、注释和其他配置。已有单一采集器的旧配置会自动识别，两种同时开启时需要重新选定。
 
-| 分组 | 变量 | 示例值 | 用途和依赖 |
-|---|---|---|---|
-| 召回与排序 | `RECALL_V2` | `1` | 选择上表中的检索路径 |
-| | `RECALL_REWRITE` | `0` | 混合模式下按需改写查询，可能增加一次模型调用 |
-| | `METAMEM` | `1` | 判断证据是否足够，检查候选之间的冲突 |
-| | `CONTEXT_ROUTE` | `1` | 对话明确指向某个人时，提高相关记录的排序 |
-| | `RERANK_FLASH` | `0` | 聊天模型精排优先使用轻量模型 |
-| 采集与蒸馏 | `RAW_ONLY` | `1` | 采集时只留原话，适合搭配切片蒸馏 |
-| | `DISTILL_SLICE` | `1` | 让采集脚本使用分批蒸馏流程，需另外安排执行 |
-| | `VALUE_GATE` | `0` | 增加预过滤、角色检查、价值判断和每批数量限制 |
-| | `VALUE_GATE_UNION` | `0` | 开启筛选后，再用旧提示词补抽一次。导入聊天跳过补抽 |
-| | `UNIFIED_GATE` | `0` | 用模型合并处理晋升和分类。只存原话时不会直接晋升 |
-| 更新与交接 | `TIMELINE` | `1` | 判断新记录是否改变旧事实 |
-| | `INVALIDATE_CHAIN` | `1` | 配合比对为旧事实标注“可能过时”，召回时降低排序 |
-| | `TIMELINE_CONFIRM` | `1` | 初判命中后再复核一次，需开启新旧比对 |
-| | `SELF_REMEMBER` | `1` | 开放 MCP 助手自记工具，身份归属仍受限制 |
-| | `HANDOFF_INJECT` | `0` | 启用精简交接读取，还需注册对应入口并准备笔记 |
-| 维护与兼容 | `CLUSTER_SUMMARY` | `1` | 允许夜间聚类归纳，需要向量、明确的归纳模型和调度 |
-| | `ATOMIC_SPLIT` | `0` | 允许将旧事实拆成多条派生记录，先用副本评估 |
-| | `CONSOLIDATE` | `0` | 允许旧版巩固脚本运行，可能改变记忆状态 |
-| | `LAYERED_RETRIEVE` | `0` | 在原检索流程中换回分层检索，便于对照或回滚 |
+日常对话先在本地匹配，问题没有可靠命中才尝试向量检索。历史追问可调用精排。设置页显示配置状态，不联网验证。向量服务读取环境变量或项目下 .env.jev 的 CF_ACCOUNT_ID 与 CF_API_TOKEN。模型服务在 .env 中配置。REWRITE_MODEL 用于深度改写，RERANK_FLASH_MODEL 优先用于精排，TIMELINE_MODEL 用于切片蒸馏的新旧比对，TIMELINE_CONFIRM_MODEL 只对初判命中的冲突复核。冲突只做可撤销的过时标记，保留旧记录。
 
-面板会提示部分依赖冲突，不会代你启用其他选项、安装定时任务或探测 API 余额。模型地址、密钥、目录、超时和数量限制需分别配置。每次新启动的钩子会读取当前配置，长期驻留的服务若仍使用旧设置，请重启对应服务。
+Dreaming 独立使用 .lumen-hooks/deepseek.env 的 DIGEST_API_KEY。开启会把最近 14 天内未处理的用户原话和上次摘要发给 DeepSeek Flash，按量计费。每天每库最多尝试一次。范围、失败重试和停用方法见[接入指南](integrations/HOOKS.md#dreaming-与分级召回)。
+
+### 维护工具
+
+旧版巩固和直接灌入日摘要的命令已停用。定时采集统一先存原话，再按切片蒸馏。夜间归纳需指定 CLUSTER_MODEL 并单独调度。拆分仅在数据库副本上预览，例如 python maintenance/split_atomic.py --offline-copy --db trial.db --show。不要将正式数据库传给拆分脚本。设置面板不会安装定时任务。
 
 ## 整理和撤回
 
@@ -403,8 +375,8 @@ python maintenance/trash.py list
 | `no such table: cards_fts` | 是否已建立卡片索引 | 在项目根目录执行 `python cards.py --build` 后再试 |
 | 手动能查到，聊天里没有 | `recall_switch.py status`、工作目录、客户端信任状态、两份日志 | 分清没有触发、触发后跳过、已输出但客户端未接收 |
 | 钩子重复输出 | 项目级、用户级和插件配置 | 同一客户端只保留一个逐条召回入口 |
-| 配置写了没变化 | 面板的来源列、`ENGRAM_ENV_FILE`、进程工作目录 | 服务和终端可能使用不同文件或环境变量 |
-| 切换新版后检索异常 | `XRERANK_URL`、模型权限和接口协议 | 临时用 `RECALL_V2=0` 对照旧路径，保留总开关 |
+| 配置写了没变化 | 环境变量覆盖、`ENGRAM_ENV_FILE`、进程工作目录 | 服务和终端可能使用不同文件或环境变量 |
+| 深度检索异常 | 模型权限和接口协议 | 检查精排和改写模型是否配置，查看本地命中和超时日志 |
 | 看到其他助手说过的话被当成用户事实 | `--why`、原始角色、`persona.env` 和导入类型 | 先排除角色映射、转贴内容及把聊天误当笔记导入的情况 |
 | 服务报错或意外产生费用 | 模型路由、后台任务、备用服务、`llm_usage` | 本地计数只覆盖记录成功的调用，实际账单以服务商为准 |
 

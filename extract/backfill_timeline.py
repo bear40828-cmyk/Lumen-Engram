@@ -26,7 +26,7 @@ def run(con, *, dry_run: bool = False, limit: int = 0) -> dict:
     import flags
     import stale
     st = {"todo": 0, "judged": 0, "found": 0, "marked": 0}
-    if not (flags.on("TIMELINE") and flags.on("INVALIDATE_CHAIN")):
+    if not flags.configured("TIMELINE_MODEL"):
         return st
     rows = con.execute(
         """SELECT f.id, f.ext_id, f.subject, f.content, f.valid_from FROM facts f

@@ -18,8 +18,8 @@
 聊天注入：最多 MAX_HITS=2；门槛 NORMAL_MIN/EXPLICIT_MIN/ENTITY_MIN（Serein：只看正文分；明确回忆略松）。
 评测（benchmark）走 topk()：直接返回召回接口的前 10 条，不经 2 条 / ≥7 分闸。
 
-整个流程由开关 ENGRAM_RECALL_V2 控制（默认关＝线上聊天一字不差）；查询改写另有开关 ENGRAM_RECALL_REWRITE
-（默认关；每轮多一次便宜模型调用，开之前先看成本估算）。
+自动召回使用分级检索，查询改写由 REWRITE_MODEL 指定。
+仅深度检索按需调用改写模型。
 """
 from __future__ import annotations
 
@@ -86,7 +86,7 @@ class Flow:
 
 
 def rewrite_on() -> bool:
-    return flags.on("RECALL_REWRITE")
+    return flags.configured("REWRITE_MODEL")
 
 
 def _label(h: dict) -> str:
@@ -347,7 +347,8 @@ def order_by_xscore(pool: list[dict], xs: list[float], *, eps: float = 0.1) -> l
 
 def build_pool(con, text: str, context: list[str], ents: list[dict], rewrites: list[str], *,
                cap: int = POOL_CAP, trace: list | None = None, per_term: int = FTS_PER_TERM,
-               vec_k: int = VEC_K, channel_cap: int | None = None, compat=None) -> list[dict]:
+               vec_k: int = VEC_K, channel_cap: int | None = None, compat=None,
+               local_only: bool = False) -> list[dict]:
     """FTS + 向量 + 专名三路并联，加权 RRF 合并，专名加分，取前 cap 条。每路先封顶再融合（Hindsight fusion 的做法）。"""
     import hybrid
     from echo import echo_sources
@@ -379,10 +380,10 @@ def build_pool(con, text: str, context: list[str], ents: list[dict], rewrites: l
                 dist.append(dict(h, term_rank=rank))
     fts.sort(key=lambda h: (h["term_rank"], -float(h.get("score") or 0)))
     dist.sort(key=lambda h: (h["term_rank"], -float(h.get("score") or 0)))
-    vq = _vec_queries(text, context, rewrites)
+    vq = [] if local_only else _vec_queries(text, context, rewrites)
     try:
         from vectors import search_many
-        vec_lists = search_many(con, vq, k=vec_k, floor=VEC_FLOOR)
+        vec_lists = search_many(con, vq, k=vec_k, floor=VEC_FLOOR) if vq else []
     except Exception:                      # noqa: BLE001  没装 numpy / 没配嵌入 → 向量路为空，照旧走全文+专名
         vec_lists = []
     lists = {"fts": fts, "distilled": dist}

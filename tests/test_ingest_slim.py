@@ -97,12 +97,12 @@ GOOD = {"subject": "tester", "type": "episodic", "content": "小测下个月想�
 class Flags(unittest.TestCase):
     def test_new_flags_default_off(self):
         with mock.patch.dict(os.environ, ENV, clear=True):
-            for k in ("RAW_ONLY", "DISTILL_SLICE", "SELF_REMEMBER", "RERANK_FLASH"):
+            for k in ("AUTO_COLLECT", "DREAMING", "SELF_REMEMBER"):
                 self.assertFalse(flags.on(k), k)
 
     def test_env_turns_on(self):
-        with mock.patch.dict(os.environ, {**ENV, "ENGRAM_RAW_ONLY": "1"}, clear=True):
-            self.assertTrue(flags.on("RAW_ONLY"))
+        with mock.patch.dict(os.environ, {**ENV,"ENGRAM_AUTO_COLLECT":"1","ENGRAM_CLIENT":"codex"},clear=True):
+            self.assertTrue(flags.collecting("codex"))
 
 
 class RawOnlyGate(Base):
@@ -122,7 +122,7 @@ class RawOnlyGate(Base):
 
     def test_off_unchanged(self):
         u, _ = self.decide({})
-        self.assertNotEqual(u.code, "raw_only")
+        self.assertEqual(u.code, "raw_only")
 
     def test_ingest_frozen_when_on(self):
         import ingest
@@ -704,7 +704,7 @@ class LlmUsage(Base):
         self.assertEqual(llm.PURPOSE_MODEL_VARS["rerank"], ("RERANK_MODEL",))        # 对比模型那条没动
         with mock.patch.dict(os.environ, ENV, clear=True):
             self.assertEqual(rerank._purpose(), "rerank")
-        with mock.patch.dict(os.environ, {**ENV, "ENGRAM_RERANK_FLASH": "1"}, clear=True):
+        with mock.patch.dict(os.environ, {**ENV, "RERANK_FLASH_MODEL":"fixture"}, clear=True):
             self.assertEqual(rerank._purpose(), "rerank_flash")
 
     def test_newer_still_uses_rerank_purpose(self):
@@ -748,22 +748,17 @@ class SchemaAndScripts(Base):
                   "llm_usage"):
             self.assertTrue(self.con.execute("SELECT 1 FROM sqlite_master WHERE name=?", (t,)).fetchone(), t)
 
-    def test_scripts_syntax_and_old_path_kept(self):
-        for s in ("hourly-ingest.sh", "auto-ingest.sh"):
-            self.assertEqual(subprocess.run([shutil.which("bash") or "bash", "-n", str(ROOT / s)]).returncode, 0, s)
-        h = (ROOT / "hourly-ingest.sh").read_text(encoding="utf-8")
-        self.assertIn("DISTILL_SLICE", h)
-        self.assertIn("from_evidence", h)                 # 旧命令还在
-        a = (ROOT / "auto-ingest.sh").read_text(encoding="utf-8")
-        self.assertIn("DISTILL_SLICE", a)
-        self.assertIn("ingest.py", a)
-
-    def test_scripts_flag_off_take_old_branch(self):
-        for s in ("hourly-ingest.sh", "auto-ingest.sh"):
-            txt = (ROOT / s).read_text(encoding="utf-8")
-            self.assertIn("exit 0", txt)
-            self.assertIn("else", txt) if False else None
-
+    def test_scripts_syntax_and_slice_only(self):
+        bash = Path("C:/Program Files/Git/bin/bash.exe")
+        runner = str(bash) if os.name == "nt" and bash.exists() else shutil.which("bash") or "bash"
+        for name in ("hourly-ingest.sh", "auto-ingest.sh", "maintenance/nightly-cluster.sh"):
+            subprocess.run([runner, "-n", name],cwd=ROOT,check=True)
+            src = (ROOT / name).read_text(encoding="utf-8")
+            if "ingest" in name:
+                self.assertIn("extract.distill_slice --apply",src)
+                self.assertNotIn("DISTILL_SLICE",src)
+                self.assertNotIn("from_evidence",src)
+                self.assertNotIn("ingest.py",src)
 
 
 def setUpModule():

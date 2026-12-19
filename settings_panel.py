@@ -1,4 +1,4 @@
-"""Local settings editor. Only registered feature flags are editable."""
+"""Four everyday permissions. Keep the independent recall marker authoritative."""
 import os
 from pathlib import Path
 import re
@@ -7,223 +7,191 @@ import tempfile
 import flags
 import recall_switch
 
-GROUPS = {
-    "召回与排序": {
-        "RECALL_V2": ("召回路径", "旧版用规则路由，混合按需切换，新版需要精排接口。"),
-        "RECALL_REWRITE": ("改写查询", "仅混合模式按需改写，可能增加模型调用。"),
-        "METAMEM": ("证据检查", "检查召回内容是否足够、是否有冲突。"),
-        "CONTEXT_ROUTE": ("人物排序", "按对话中提到的人调整混合检索排序。"),
-        "RERANK_FLASH": ("轻量精排", "优先选用 RERANK_FLASH_MODEL。"),
-    },
-    "采集与蒸馏": {
-        "RAW_ONLY": ("只存原话", "采集时先存证据，建议搭配切片蒸馏。"),
-        "DISTILL_SLICE": ("切片蒸馏", "采集脚本在会话安静后分批提取记忆。"),
-        "VALUE_GATE": ("记忆筛选", "额外检查价值、角色和引文，限制每批数量。"),
-        "VALUE_GATE_UNION": ("补充抽取", "筛选开启后再调旧模型提示词，导入聊天除外。"),
-        "UNIFIED_GATE": ("模型分类", "用模型进行分类和晋升，只存原话时不晋升。"),
-    },
-    "更新与交接": {
-        "TIMELINE": ("新旧比对", "用模型判断旧事实是否被新事实取代。"),
-        "INVALIDATE_CHAIN": ("过时标记", "配合新旧比对写入标记，保留原始事实。"),
-        "TIMELINE_CONFIRM": ("二次复核", "对初判命中的内容再调用一次模型。"),
-        "SELF_REMEMBER": ("助手自记", "开放 MCP 自记工具，写入待核候选。"),
-        "HANDOFF_INJECT": ("开场交接", "需接入交接钩子，独立于逐条自动召回。"),
-    },
-    "维护与兼容": {
-        "CLUSTER_SUMMARY": ("夜间归纳", "需向量、CLUSTER_MODEL 和单独调度。"),
-        "ATOMIC_SPLIT": ("拆分旧事实", "实验功能，只建议在副本中运行。"),
-        "CONSOLIDATE": ("旧版巩固", "允许旧版巩固脚本运行，可能改变记忆状态。"),
-        "LAYERED_RETRIEVE": ("旧版分层检索", "用于回滚或对照，替代默认的混合检索。"),
-    },
+ROOT = Path(__file__).resolve().parent
+LABELS = {
+    "AUTO_COLLECT": ("自动采集", "保存所选客户端的新对话，在本地提取偏好与决定。"),
+    "AUTO_RECALL": ("自动召回", "新窗口读取近期记忆或交接摘录。日常优先本地检索，追问旧事时按需调用已配置的模型。"),
+    "DREAMING": ("Dreaming", "采集后在后台整理近期记忆。会向 DeepSeek 发送用户原话和上次摘要，每库每天最多一次，按量计费。"),
+    "SELF_REMEMBER": ("助手主动写入", "允许本地 MCP 助手写入待核候选。远程连接器的权限单独管理。"),
 }
-LABELS = {k: label for group in GROUPS.values() for k, (label, _) in group.items()}
-MODES = {"0": "旧版", "hybrid": "混合", "1": "新版"}
 ASSIGN = re.compile(r"^([ \t]*ENGRAM_([A-Z0-9_]+)[ \t]*=[ \t]*)([^\r\n]*)")
-
-
-def warnings(values):
-    pairs = [
-        ("RECALL_REWRITE", "RECALL_V2", "hybrid"),
-        ("VALUE_GATE_UNION", "VALUE_GATE", "1"),
-        ("TIMELINE_CONFIRM", "TIMELINE", "1"),
-        ("INVALIDATE_CHAIN", "TIMELINE", "1"),
-        ("UNIFIED_GATE", "RAW_ONLY", "0"),
-    ]
-    notes = []
-    for child, parent, mode in pairs:
-        if values[child] == "1" and values[parent] != mode:
-            state = MODES[mode] if parent == "RECALL_V2" else ("开" if mode == "1" else "关")
-            notes.append(f"{LABELS[child]}需将{LABELS[parent]}设为{state}")
-    return notes
+CLIENT_NAMES = {"": "请选择客户端", "codex": "Codex", "dsh": "DSH"}
 
 
 def read(path):
     return path.read_bytes() if path.exists() else None
 
 
-def snapshot(data):
+def snapshot(data, root=ROOT):
     entries = {}
-    for line in (data or b"").decode("utf-8").splitlines():
+    for line in (data or b"").decode("utf-8-sig").splitlines():
         match = ASSIGN.match(line)
-        if match and match[2] in flags.DEFAULTS:
-            entries[match[2]] = match[3].strip("\"'")
-    values, sources = {}, {}
-    for name in flags.DEFAULTS:
-        key = "ENGRAM_" + name
-        sources[name] = "环境变量" if key in os.environ else ("文件" if name in entries else "默认")
-        values[name] = flags.mode(name, os.environ.get(key, entries.get(name)))
+        if match:
+            entries["ENGRAM_" + match[2]] = match[3].strip().strip("\"'")
+    values, sources = flags.settings(entries)
+    values["AUTO_RECALL"] = str(int(recall_switch.enabled(root)))
+    sources["AUTO_RECALL"] = "本机"
     return values, sources
 
 
-def save(path, original, edits):
-    if not edits:
+def save(path, original, edits, *, root=ROOT, expected_recall=None, migrate=False):
+    values, sources = snapshot(original, root)
+    if not edits and not migrate:
         return
-    lines = (original or b"").decode("utf-8").splitlines(keepends=True)
-    newline = "\r\n" if b"\r\n" in (original or b"") else "\n"
-    positions = {}
-    for i, line in enumerate(lines):
-        match = ASSIGN.match(line)
-        if match:
-            positions[match[2]] = (i, match)
+    if read(path) != original or (expected_recall is not None and values["AUTO_RECALL"] != expected_recall):
+        raise ValueError("设置已在其他地方修改，请重新载入")
     for name, value in edits.items():
-        if name not in flags.DEFAULTS or flags.mode(name, value) != value:
-            raise ValueError("开关名称或取值无效")
-        if "ENGRAM_" + name in os.environ:
-            raise ValueError(f"{name} 已由环境变量指定")
-        if name in positions:
-            i, match = positions[name]  # Match llm.load_env: last assignment wins.
-            lines[i] = match[1] + value + lines[i][match.end():]
-        else:
-            if lines and not lines[-1].endswith(("\r", "\n")):
-                lines.append(newline)
-            lines.append(f"ENGRAM_{name}={value}{newline}")
-    payload = "".join(lines).encode("utf-8")
-    if read(path) != original:
-        raise ValueError("配置已被其他程序修改，请重新载入。")
-    tmp = tempfile.NamedTemporaryFile(dir=path.parent, prefix=".env.", delete=False)
-    temp = Path(tmp.name)
+        if name not in values or not isinstance(value,str) or sources[name] == "环境变量":
+            raise ValueError("项目不可修改")
+        if value not in (flags.CLIENTS if name == "CLIENT" else ("0", "1")):
+            raise ValueError("取值无效")
+    values.update(edits)
+    if values["AUTO_COLLECT"] == "1" and not values["CLIENT"]:
+        raise ValueError("请先选择采集客户端")
+    data = original or b""
+    newline = "\r\n" if b"\r\n" in data else "\n"
+    bom = b"\xef\xbb\xbf" if data.startswith(b"\xef\xbb\xbf") else b""
+    changes = {k:v for k,v in edits.items() if k != "AUTO_RECALL"}
+    if sources["CLIENT"] == "旧配置" or migrate:
+        for k in ("AUTO_COLLECT","CLIENT"):
+            if sources[k] != "环境变量" and values[k]:
+                changes[k] = values[k]
+    lines = []
+    for line in data.decode("utf-8-sig").splitlines(keepends=True):
+        m = ASSIGN.match(line)
+        if m and (m[2] in changes or (migrate and m[2] in flags.RETIRED)):
+            continue
+        lines.append(line)
+    if changes and lines and not lines[-1].endswith(("\n","\r")):
+        lines.append(newline)
+    lines.extend(f"ENGRAM_{k}={v}{newline}" for k,v in changes.items())
+    payload = bom + "".join(lines).encode("utf8")
+    tmp = None
+    before = recall_switch.enabled(root)
     try:
-        with tmp:
-            tmp.write(payload)
-        if read(path) != original:
-            raise ValueError("配置已被其他程序修改，请重新载入。")
-        os.replace(temp, path)
+        if payload != data:
+            with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".env.", delete=False) as out:
+                tmp = Path(out.name)
+                out.write(payload)
+            if read(path) != original:
+                raise ValueError("文件已更改，请重新载入")
+        if "AUTO_RECALL" in edits:
+            recall_switch.set_enabled(edits["AUTO_RECALL"] == "1",root)
+        if tmp:
+            os.replace(tmp,path)
+    except Exception:
+        if "AUTO_RECALL" in edits and recall_switch.enabled(root) != before:
+            recall_switch.set_enabled(before,root)
+        raise
     finally:
-        temp.unlink(missing_ok=True)
+        if tmp:
+            tmp.unlink(missing_ok=True)
+
+
+def model_status(root=ROOT):
+    import llm
+    key = llm.load_env(root / ".lumen-hooks/deepseek.env").get("DIGEST_API_KEY")
+    vector_env = llm.load_env(root / ".env.jev")
+    return [
+        ("Dreaming · DeepSeek Flash", "已配置密钥" if key else "未配置密钥"),
+        ("向量检索", "已配置" if all(os.getenv(k) or vector_env.get(k) for k in ("CF_ACCOUNT_ID","CF_API_TOKEN")) else "未配置"),
+        ("模型精排", "已配置" if llm.routes_for("rerank_flash") else "未配置"),
+        *[(label, "已指定模型" if flags.configured(k) else "未指定模型")
+          for k,label in (("REWRITE_MODEL","深度查询改写"), ("TIMELINE_MODEL","蒸馏时新旧比对"),
+                          ("TIMELINE_CONFIRM_MODEL","冲突复核"), ("CLUSTER_MODEL","夜间归纳"))],
+    ]
 
 
 def panel(path):
     import tkinter as tk
     from tkinter import ttk, messagebox
-
     win = tk.Tk()
-    win.title("Lumen · 功能设置")
-    shell = ttk.Frame(win, padding=16)
-    shell.pack(fill="both", expand=True)
-    header = ttk.Frame(shell)
-    header.pack(fill="x", pady=(0, 10))
-    ttk.Label(header, text="功能设置", font=("Microsoft YaHei UI", 15, "bold")).pack(side="left")
-
-    def refresh_master():
-        master.config(text="自动召回已开启" if recall_switch.enabled() else "自动召回已关闭")
-
-    def open_master():
-        recall_switch.panel(win)
-        refresh_master()
-
-    master = ttk.Label(header)
-    ttk.Button(header, text="独立召回开关", command=open_master).pack(side="right")
-    master.pack(side="right", padx=10)
-    win.bind("<FocusIn>", lambda event: refresh_master() if event.widget is win else None)
-    refresh_master()
-    ttk.Label(shell, text=f"配置文件   {path}", wraplength=690).pack(anchor="w", pady=(0, 10))
+    win.title("Lumen · 记忆设置")
+    shell = ttk.Frame(win,padding=18)
+    shell.pack(fill="both",expand=True)
     tabs = ttk.Notebook(shell)
-    tabs.pack(fill="both", expand=True)
-    fields, widgets, origins = {}, {}, {}
-    original, baseline = None, {}
-    status = ttk.Label(shell, wraplength=680)
-
-    def values():
-        return {name: var.get() for name, var in fields.items()}
-
+    tabs.pack(fill="both",expand=True)
+    daily, setup, tools = [ttk.Frame(tabs,padding=18) for _ in range(3)]
+    for page,title in zip((daily,setup,tools),("日常设置","客户端与模型","维护工具")):
+        tabs.add(page,text="  "+title+"  ")
+    fields, widgets = {}, {}
+    baseline = {}
+    original = None
+    status = ttk.Label(shell,wraplength=570)
     def changes():
-        return {k: v for k, v in values().items() if baseline[k] != v}
-
+        return {k:v.get() for k,v in fields.items() if v.get()!=baseline.get(k)}
     def update(*_):
         if not baseline:
             return
-        pending = changes()
-        notes = warnings(values())
-        status.config(text="  ·  ".join([f"{len(pending)} 项未保存", *notes]),
-                      foreground="#9a4800" if notes else "#405568")
-        submit.config(state="normal" if pending else "disabled")
-
-    for group, items in GROUPS.items():
-        page = ttk.Frame(tabs, padding=12)
-        tabs.add(page, text="  " + group + "  ")
-        page.columnconfigure(2, weight=1)
-        for i, (name, (label, detail)) in enumerate(items.items()):
-            var = fields[name] = tk.StringVar(value="0")
-            var.trace_add("write", update)
-            title = ttk.Frame(page)
-            title.grid(row=i, column=0, sticky="w", pady=8)
-            ttk.Label(title, text=label).pack(anchor="w")
-            ttk.Label(title, text=name, foreground="#596779").pack(anchor="w")
-            options = ttk.Frame(page)
-            options.grid(row=i, column=1, sticky="w", padx=12)
-            if name == "RECALL_V2":
-                for key, caption in MODES.items():
-                    ttk.Radiobutton(options, text=caption, variable=var, value=key).pack(side="left")
-            else:
-                ttk.Checkbutton(options, text="开启", variable=var, onvalue="1", offvalue="0").pack()
-            widgets[name] = options.winfo_children()
-            ttk.Label(page, text=detail, wraplength=295).grid(row=i, column=2, sticky="w")
-            origins[name] = ttk.Label(page, foreground="#596779")
-            origins[name].grid(row=i, column=3, padx=(10, 0))
-
+        n = len(changes())
+        status.config(text=f"有 {n} 项未保存" if n else "当前客户端  "+CLIENT_NAMES[fields["CLIENT"].get()])
+        submit.config(state="normal" if n else "disabled")
+    for i,(k,(label,detail)) in enumerate(LABELS.items()):
+        field = fields[k] = tk.StringVar()
+        field.trace_add("write",update)
+        widget = widgets[k] = ttk.Checkbutton(daily,text=label,variable=field)
+        widget.grid(row=i,column=0,sticky="nw",pady=14,padx=(0,24))
+        ttk.Label(daily,text=detail,wraplength=380,justify="left").grid(row=i,column=1,sticky="w",pady=14)
+    fields["CLIENT"] = tk.StringVar()
+    fields["CLIENT"].trace_add("write",update)
+    ttk.Label(setup,text="本库使用的客户端").pack(anchor="w")
+    row = ttk.Frame(setup)
+    row.pack(anchor="w",pady=8)
+    for c in flags.CLIENTS:
+        ttk.Radiobutton(row,text=CLIENT_NAMES[c],variable=fields["CLIENT"],value=c).pack(side="left",padx=10)
+    ttk.Label(setup,text="更换客户端不会清空库。不同助手请分别安装。").pack(anchor="w")
+    models = ttk.Label(setup,justify="left")
+    models.pack(anchor="w",pady=10)
+    ttk.Label(setup,text=f"模型配置文件  {path}",wraplength=520).pack(anchor="w")
+    ttk.Button(setup,text="打开配置所在文件夹",command=lambda:os.startfile(str(path.parent))).pack(anchor="w",pady=8)
+    ttk.Label(tools,wraplength=500,justify="left",text=(
+        "夜间归纳、旧事实拆分与撤回属于独立维护操作。这里不会启动任务或改写数据库。\n\n"
+        "拆分前先复制数据库，在副本中预览。具体命令和备份步骤见使用说明。")).pack(anchor="w")
+    ttk.Button(tools,text="查看使用说明",command=lambda:os.startfile(str(ROOT/"README.md"))).pack(anchor="w",pady=12)
     def reload_file():
-        nonlocal original, baseline
+        nonlocal original,baseline
         try:
-            data = read(path)
-            current, sources = snapshot(data)
-        except (OSError, UnicodeError) as exc:
-            messagebox.showerror("无法读取配置", str(exc), parent=win)
-            return
-        original, baseline = data, current
-        for k, field in fields.items():
-            field.set(current[k])
-            origins[k].config(text=sources[k])
-            for widget in widgets[k]:
-                widget.config(state="disabled" if sources[k] == "环境变量" else "normal")
-        update()
-
+            original = read(path)
+            baseline, sources = snapshot(original)
+            for k,v in fields.items():
+                v.set(baseline[k])
+                disabled = sources[k] == "环境变量"
+                for w in (row.winfo_children() if k=="CLIENT" else [widgets[k]]):
+                    w.config(state="disabled" if disabled else "normal")
+            models.config(text="\n".join(f"{k}    {v}" for k,v in model_status())+"\n仅检查配置，未联网验证。")
+            update()
+        except (OSError,ValueError) as exc:
+            messagebox.showerror("读取失败",str(exc),parent=win)
     def apply():
-        notes = warnings(values())
-        if notes and not messagebox.askyesno("依赖提示", "\n".join(notes) + "\n仍要保存吗？", parent=win):
-            return
+        edits = changes()
         try:
-            save(path, original, changes())
-        except (OSError, ValueError) as exc:
-            messagebox.showerror("未能保存", str(exc), parent=win)
-            return
-        reload_file()
-
+            if edits.get("DREAMING")=="1":
+                if fields["AUTO_COLLECT"].get()!="1" or not fields["CLIENT"].get():
+                    raise ValueError("请先选择客户端并开启自动采集")
+                if model_status()[0][1]!="已配置密钥":
+                    raise ValueError("请先配置 .lumen-hooks/deepseek.env 中的 DIGEST_API_KEY")
+                if not messagebox.askyesno("启用付费整理", "将向 DeepSeek 发送最近 14 天内尚未整理的用户原话和上次摘要，按量计费。确认启用？", parent=win):
+                    return
+            if "CLIENT" in edits and baseline["CLIENT"] and not messagebox.askyesno("更换客户端","新客户端将访问同一记忆库。确认切换？",parent=win):
+                return
+            save(path,original,edits,expected_recall=baseline["AUTO_RECALL"],migrate=True)
+            reload_file()
+        except (OSError,ValueError) as exc:
+            messagebox.showerror("保存失败",str(exc),parent=win)
     def discard():
-        return not baseline or not changes() or messagebox.askyesno("放弃修改", "放弃未保存的修改吗？", parent=win)
-
-    win.protocol("WM_DELETE_WINDOW", lambda: discard() and win.destroy())
-    status.pack(anchor="w", pady=10)
-    footer = ttk.Frame(shell)
+        return not changes() or messagebox.askyesno("放弃修改","放弃未保存的修改吗？",parent=win)
+    win.protocol("WM_DELETE_WINDOW",lambda:discard() and win.destroy())
+    status.pack(anchor="w",pady=10)
+    footer=ttk.Frame(shell)
     footer.pack(fill="x")
-    ttk.Label(footer, text="只保存改动项，不启动任务。").pack(side="left")
-    submit = ttk.Button(footer, text="保存修改", command=apply, state="disabled")
+    submit=ttk.Button(footer,text="保存修改",command=apply,state="disabled")
     submit.pack(side="right")
-    ttk.Button(footer, text="重新载入", command=lambda: discard() and reload_file()).pack(side="right", padx=8)
+    ttk.Button(footer,text="重新载入",command=lambda:discard() and reload_file()).pack(side="right",padx=8)
     reload_file()
     win.mainloop()
 
 
 if __name__ == "__main__":
-    os.chdir(Path(__file__).resolve().parent)
+    os.chdir(ROOT)
     import persona
     panel(Path(persona.env_file()).resolve())

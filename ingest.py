@@ -85,36 +85,7 @@ def ingest_one(con, digest: Path) -> dict:
 
 
 def main() -> int:
-    import flags
-    if flags.on("RAW_ONLY"):
-        # 任务三：每日摘要不再产出事实（摘要只当参考；原话已由 extract/collect.py 进 evidence，由 distill_slice 整理）
-        print("已冻结（RAW_ONLY）：每日摘要不再灌库")
-        return 0
-    con = connect()
-    want = sys.argv[1] if len(sys.argv) > 1 else None
-    files = sorted(DIGESTS.glob("*.md"))
-    if want:
-        files = [f for f in files if f.stem == want]
-    if not files:
-        print("没有匹配的摘要文件", file=sys.stderr)
-        return 1
-
-    total = {"promoted": 0, "gate_no": 0, "no_source": 0, "dup": 0}
-    for f in files:
-        t = ingest_one(con, f)
-        if t.get("skipped_file"):
-            print(f"{f.stem}  出处 jsonl 不在了，跳过")
-            continue
-        for k in total:
-            total[k] += t.get(k, 0)
-        print(f"{f.stem}  晋升 {t['promoted']:>3}   门控拒 {t['gate_no']:>3}   "
-              f"无原话 {t['no_source']:>3}   重复 {t['dup']:>3}")
-
-    print(f"\n合计：晋升 {total['promoted']}，门控拒 {total['gate_no']}，"
-          f"无原话 {total['no_source']}，重复 {total['dup']}")
-    s = stats(con)
-    print(f"库：证据 {s['evidence']}（已核对 {s['evidence_verified']}）"
-          f"｜事实 {s['facts_by_status']}｜当下有效 {s['live']}｜钉住 {s['pinned']}")
+    print("每日摘要直接入库已冻结，请使用切片蒸馏。")
     return 0
 
 

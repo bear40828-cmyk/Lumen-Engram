@@ -100,7 +100,8 @@ IMPORT_MARKER = "[Lumen imported chat]\n"
 
 
 def is_import(locator):
-    return (locator or "").startswith(("chatgpt:conv:", "claude:conv:", "jsonl:conv:"))
+    return (locator or "").startswith(("chatgpt:conv:", "claude:conv:", "jsonl:conv:",
+                                       "codex:conv:", "dsh:conv:"))
 
 
 def import_body(text):
@@ -109,7 +110,7 @@ def import_body(text):
 
 
 def build_prompt(chunk_text: str) -> str:
-    """ENGRAM_VALUE_GATE 开：用封闭类别 + 「预计拒绝大多数」的提示词；关：原提示词一字不差。"""
+    """导入时选原句，普通蒸馏使用分类提示词。"""
     import value_gate as VG
     if chunk_text.startswith(IMPORT_MARKER):
         return (
@@ -125,16 +126,12 @@ def build_prompt(chunk_text: str) -> str:
             '只输出 JSON {"facts":[{"src":0,"subject":"user","type":"semantic",'
             '"category":"correction","quote":"原句","content":"原句","confidence":0.8}]}。'
             '没有合适原句返回 {"facts":[]}。\n' + chunk_text[len(IMPORT_MARKER):])
-    if VG.enabled():
-        return VG.PROMPT_GATE.format(chunk=chunk_text, extra=VG.EXTRA_RULES)
-    return PROMPT.format(chunk=chunk_text)
+    return VG.PROMPT_GATE.format(chunk=chunk_text, extra=VG.EXTRA_RULES)
 
 
 def prefilter_evs(evs: list[dict]) -> list[dict]:
-    """确定性预过滤（零 LLM；只在 VALUE_GATE 开时有效）：心跳/应答/工具输出/JSON/Error/太短的证据不送模型。"""
+    """确定性预过滤（本地）：心跳/应答/工具输出/JSON/Error/太短的证据不送模型。"""
     import value_gate as VG
-    if not VG.enabled():
-        return evs
     out = []
     for ev in evs:
         why = VG.prefilter(ev["content"])
@@ -154,34 +151,7 @@ def call_model(chunk_text: str) -> list[dict]:
     m = re.search(r"\{.*\}", text, re.S)
     got = json.loads(m.group(0) if m else text)
     facts = got.get("facts", []) or []
-    return facts + call_model_old(chunk_text)
-
-
-def union_on() -> bool:
-    """召回补偿（ENGRAM_VALUE_GATE_UNION，默认关）：闸开时，旧抽取器提示词在同一片段上也跑一遍，候选并进来过同一套后检。"""
-    try:
-        import flags
-        import value_gate as VG
-        return VG.enabled() and flags.on("VALUE_GATE_UNION")
-    except Exception:                                        # noqa: BLE001
-        return False
-
-
-def call_model_old(chunk_text: str) -> list[dict]:
-    """召回补偿的第二路：旧提示词（PROMPT）的输出，每条打上 _old=True。没开/出错＝空（新提示词的结果照用）。"""
-    if chunk_text.startswith(IMPORT_MARKER) or not union_on():
-        return []
-    try:
-        text = chat([
-            {"role": "system", "content": "你只输出合法 JSON。"},
-            {"role": "user", "content": PROMPT.format(chunk=chunk_text)},
-        ], purpose="extract", max_tokens=2500, timeout=TIMEOUT_S)
-        m = re.search(r"\{.*\}", text, re.S)
-        got = json.loads(m.group(0) if m else text)
-        return [{**f, "_old": True} for f in (got.get("facts", []) or []) if isinstance(f, dict)]
-    except Exception as e:                                   # noqa: BLE001
-        print(f"旧抽取器补偿路失败（忽略）：{type(e).__name__}", file=sys.stderr)
-        return []
+    return facts
 
 
 def load_evidence(con, since: str, until: str) -> list[dict]:
@@ -189,6 +159,7 @@ def load_evidence(con, since: str, until: str) -> list[dict]:
     rows = con.execute(
         """SELECT id, occurred_at, source_actor, content, source_locator FROM evidence
            WHERE source_kind='chat' AND occurred_at >= ? AND occurred_at < ?
+             AND COALESCE(source_path,'') NOT LIKE 'lumen-session://%'
              AND source_actor IN (?,?,?,?)
            ORDER BY occurred_at, id""", (since, until, *persona.ACTORS)).fetchall()
     out = []
@@ -306,15 +277,12 @@ def _second_hit(fact: dict, chunk: list[dict], hit: dict):
     cands += [ev for ev in chunk if ev is not hit]
     import value_gate as _V
     for ev in cands:
-        if _V.enabled():
-            # 值得记闸：quote2 必须出自另一个说话人、另一条（另一行）原话；同一条证据的几段、或和第一句同一行的不算
-            if ev is hit or (ev.get("id") is not None and ev.get("id") == hit.get("id")):
+        # 值得记闸：quote2 必须出自另一个说话人、另一条（另一行）原话；同一条证据的几段、或和第一句同一行的不算
+        if ev is hit or (ev.get("id") is not None and ev.get("id") == hit.get("id")):
+            continue
+        if _V.quote_in(q2, ev["content"]) and ev.get("source_actor") and ev.get("source_actor") != hit.get("source_actor"):
+            if _V.quote_in_thinking(ev["content"], q2):            # quote2 也不许是英文思考文本
                 continue
-            if _V.quote_in(q2, ev["content"]) and ev.get("source_actor") and ev.get("source_actor") != hit.get("source_actor"):
-                if _V.quote_in_thinking(ev["content"], q2):            # quote2 也不许是英文思考文本
-                    continue
-                return ev
-        elif q2 in ev["content"] and ev.get("source_actor") and ev.get("source_actor") != hit.get("source_actor"):
             return ev
     return None
 
@@ -347,7 +315,7 @@ def check(fact: dict, chunk: list[dict]) -> tuple[dict | None, str]:
     content = str(fact.get("content", "")).strip()
     quote = str(fact.get("quote", "")).strip()
     import value_gate as _VG
-    if not typ and _VG.enabled():                     # 值得记闸的提示词没有 type 字段：按 category 补（否则全被「type 不对」挡掉）
+    if not typ:                     # 值得记闸的提示词没有 type 字段：按 category 补（否则全被「type 不对」挡掉）
         typ = _VG.TYPE_FOR_CATEGORY.get(str(fact.get("category") or "").strip(), "")
     if subj not in SUBJECTS:
         return None, f"subject 不在名单：{subj}"
@@ -363,7 +331,7 @@ def check(fact: dict, chunk: list[dict]) -> tuple[dict | None, str]:
         src = -1
     # quote 必须逐字在证据里。先看它说的那条，对不上再全块找一遍（模型编号偶尔错位）
     def _has(q, text):                                # 闸开：忽略空白差异、弯/直引号、全/半角标点、大小写（模型常改这些）
-        return q in text or (_VG.enabled() and _VG.quote_in(q, text))
+        return q in text or _VG.quote_in(q, text)
     hit = None
     if 0 <= src < len(chunk) and "import_body" in chunk[src]:
         hit = chunk[src]
@@ -385,16 +353,15 @@ def check(fact: dict, chunk: list[dict]) -> tuple[dict | None, str]:
         hit = next((ev for ev in chunk if "import_body" not in ev and _has(quote, ev["content"])), None)
     if hit is None:
         return None, f"quote 在原话里找不到：{quote[:30]}"
-    if _VG.enabled():
-        if len(_VG.norm_quote(quote)) > _VG.QUOTE_REJECT:                       # 整段/跨行照抄的不当引文
-            _VG.reject("post:quote-too-long")
-            return None, "post:quote-too-long：值得记闸"
-        if _VG.quote_in_thinking(hit["content"], quote):                         # 英文思考文本只当上下文，不当引文来源
-            _VG.reject("pre:thinking-text")
-            return None, "pre:thinking-text：值得记闸"
-        quote = _VG.cap_quote(quote)                                             # 超长引文截到 QUOTE_MAX 字（仍是原话子串）
-        if len(quote) < MIN_QUOTE:
-            return None, "quote 太短"
+    if len(_VG.norm_quote(quote)) > _VG.QUOTE_REJECT:                       # 整段/跨行照抄的不当引文
+        _VG.reject("post:quote-too-long")
+        return None, "post:quote-too-long：值得记闸"
+    if _VG.quote_in_thinking(hit["content"], quote):                         # 英文思考文本只当上下文，不当引文来源
+        _VG.reject("pre:thinking-text")
+        return None, "pre:thinking-text：值得记闸"
+    quote = _VG.cap_quote(quote)                                             # 超长引文截到 QUOTE_MAX 字（仍是原话子串）
+    if len(quote) < MIN_QUOTE:
+        return None, "quote 太短"
     try:
         conf = float(fact.get("confidence", 0.5))
     except (TypeError, ValueError):
@@ -404,7 +371,7 @@ def check(fact: dict, chunk: list[dict]) -> tuple[dict | None, str]:
     actor = hit.get("source_actor")
     hit2 = None
     reattributed = False
-    if _VG.enabled() and subj == persona.USER and actor == "claude" and fact.get("category") in ("decision", "preference", "correction"):
+    if subj == persona.USER and actor == "claude" and fact.get("category") in ("decision", "preference", "correction"):
         # 12495 型：模型把助手的建议写成了她的决定。她随后在窗口里明确同意（紧随其后的她的话）→ 改记 us 的约定（a）；没有她的同意就照旧被回声挡。
         ag = _VG.find_user_agreement(chunk, hit, content)
         if ag is not None and echo.us_ok({actor, ag.get("source_actor")}):
@@ -422,8 +389,9 @@ def check(fact: dict, chunk: list[dict]) -> tuple[dict | None, str]:
     # 数字校验（task2-09）：年、日期、数字必须出自 quote 或原话，不许模型补
     import value_gate as VG
     category = "agreement" if reattributed else fact.get("category")
-    if VG.enabled():
-        # 值不值得记闸（只在开关开时）：预过滤 → 角色规则 → 后检；置信度分档。每次拒绝按原因计数。
+    if category or "keep" in fact or fact.get("_old"):
+        # 旧版记录没有类别，仍须通过来源、角色、数字与实体检查。
+        # 分类候选：预过滤 → 角色规则 → 后检；置信度分档。每次拒绝按原因计数。
         actors = {actor} | ({hit2.get("source_actor")} if hit2 else set())
         if fact.get("_old") and not category:                  # 旧抽取器（召回补偿路径）没有 category：按关键词推；推不出来的不要
             category = VG.infer_category_union(content, actors, subj, typ)
@@ -469,12 +437,11 @@ def check(fact: dict, chunk: list[dict]) -> tuple[dict | None, str]:
            "occurred_at": hit["occurred_at"], "confidence": conf, "category": category}
     if ev.action == "review":
         out["review"] = ev.reason                       # 归属拿不准：入库但 status=uncertain，等人看
-    if VG.enabled():
-        out["priority"] = VG.is_priority(subj, category, content, actor, quote=quote)
-        out["old"] = bool(fact.get("_old"))
-        if reattributed:
-            VG.REATTRIBUTED["us:reattributed"] += 1
-            out["reattributed"] = True
+    out["priority"] = VG.is_priority(subj, category, content, actor, quote=quote)
+    out["old"] = bool(fact.get("_old"))
+    if reattributed:
+        VG.REATTRIBUTED["us:reattributed"] += 1
+        out["reattributed"] = True
     return out, ""
 
 
@@ -484,8 +451,6 @@ def gate_pass(facts: list[dict], chunk: list[dict]) -> list[tuple[dict | None, s
     高置信的大事（priority）可超到 5 条（value_gate.select_with_cap）。新提示词的候选排在旧抽取器的前面。"""
     import value_gate as VG
     res = [check(f, chunk) for f in facts]
-    if not VG.enabled():
-        return res
     idx = [i for i, (ok, _) in enumerate(res) if ok]
     order = sorted(idx, key=lambda i: (bool(facts[i].get("_old")), i))          # 新的在前、旧的在后
     sel = VG.select_with_cap([res[i][0] for i in order])
@@ -559,7 +524,8 @@ def main() -> int:
                 " AND status IN ('candidate','confirmed') AND valid_to IS NULL",
                 (ok["subject"], sha256(ok["content"]))).fetchone()
             target = None
-            if not live_dup and not args.no_timeline and ok["subject"] == persona.USER:   # 只有她的事才会被标「可能过时」，别的不必问模型
+            import flags
+            if not live_dup and not args.no_timeline and ok["subject"] == persona.USER and flags.configured("TIMELINE_MODEL"):   # 只有她的事才会被标「可能过时」，别的不必问模型
                 olds = timeline.candidates(con, ok["subject"], ok["content"], ok["occurred_at"])
                 idx, why = timeline.judge(ok["content"], ok["occurred_at"], olds)
                 if idx is not None:

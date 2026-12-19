@@ -197,9 +197,7 @@ def skip_input(text: str) -> str | None:
     if SYNTHETIC.search(text):
         return "系统／工具消息"
     if len(text) > MAX_AUTO_INPUT and not EXPLICIT_RECALL.search(text):
-        import flags
-        if not flags.on("RECALL_V2"):
-            return "长篇粘贴且未要求回忆"
+        return "长篇粘贴且未要求回忆"
     return None
 
 
@@ -590,185 +588,9 @@ def main() -> int:
         log(f"不查 | {text[:40]} | {skipped}")
         return 0
 
-    try:
-        import flags as _flags
-        v2 = _flags.on("RECALL_V2")
-        if not v2 and _flags.raw("RECALL_V2") == "hybrid":
-            # 混合：有直通专名 / 问到具体作品 → 新路径；回忆口吻和其余句子走旧路径原样（回放：回忆句交给 v2 会掉召回）
-            v2 = hybrid_trigger(text) == "work" or has_direct_entity(text)
-    except Exception:                                        # noqa: BLE001
-        v2 = False
-    if v2:                                                   # 召回改造：规则路由不再有否决权（见 recall_flow.py）
-        return main_v2(data, text)
-
-    pre_skipped = pre_recall_skip(text)
-    if pre_skipped:
-        log(f"不查 | {text[:40]} | {pre_skipped}")
+    if pre_recall_skip(text):
         return 0
-
-    search_text, used_context = contextual_query(data, text)
-    search_text = strip_wrappers(search_text)
-    if not search_text:
-        log(f"不查 | {text[:40]} | 纯附件/通知包装，没有可检索的话")
-        return 0
-
-    # 没有指向性的词就别查——除非她明确要求回忆
-    marks = distinctive_terms(search_text)
-    if not marks and not EXPLICIT_RECALL.search(text) and not QUESTION.search(text):
-        log(f"不查 | {text[:40]} | 无指向性词")
-        return 0
-
-    sys.path.insert(0, ENGRAM)
-    try:
-        from retrieve import log_recall, retrieve
-        from store.store import connect
-    except Exception as e:                                   # noqa: BLE001
-        log(f"import 失败：{e}")
-        return 0
-
-    # 遥测：库里查到了 ≠ 上下文里用上了。这条路后面还有两道闸，
-    # 所以每条出口都自报最终决定，别让被闸掉的那些混进成功召回。
-    # 任何记账失败都吞掉——遥测坏了不能把这次对话也带崩。
-    def tel(r, decision, reason, selected=None):
-        try:
-            rid = log_recall(con, text, r, decision=decision, reason=reason,
-                             selected=selected)
-            if selected:
-                record_scope(con, rid)
-        except Exception as e:                               # noqa: BLE001
-            log(f"遥测失败：{e}")
-
-    try:
-        con = connect()
-        r = retrieve(con, search_text, who=None)
-    except Exception as e:                                   # noqa: BLE001
-        log(f"召回失败：{e}")
-        return 0
-
-    pinned = pinned_candidates(con, search_text)
-    contextual = contextual_candidates(con, search_text)
-    if not r.should_recall and (not pinned and not contextual or "软话" in (r.reason or "")):
-        tel(r, "skip", f"router:{r.reason}")
-        log(f"不查 | {text[:40]} | {r.reason}")
-        return 0
-
-    # 按意思找（vectors.py）：只在路由判了要翻旧账时才加，补「换个说法就对不上」的漏。
-    # 放在关键词结果前面，免得被精排的 12 条上限截掉；判对判错仍交给精排。
-    vec = []
-    # 混合召回（默认，任务二·步骤3）已经把向量候选合并进 r.hits 了，这里不重复调一次嵌入接口；
-    # 只有回滚到旧分层路径（ENGRAM_LAYERED_RETRIEVE=1，r.mode=="layered"）才在这里补向量。
-    if r.should_recall and getattr(r, "mode", "layered") != "hybrid":
-        try:
-            from vectors import search as vsearch
-            vec = vsearch(con, search_text, k=4, floor=0.55)
-        except Exception as e:                               # noqa: BLE001
-            log(f"向量失败：{e}")
-    seen_ids = {p["ext_id"] for p in pinned + contextual}
-    vec = [v for v in vec if v["ext_id"] not in seen_ids]
-    seen_ids |= {v["ext_id"] for v in vec}
-    r.hits = pinned + contextual + vec + [h for h in (r.hits if r.should_recall else [])
-                                          if h.get("ext_id") not in seen_ids]
-    try:                                                     # 防回声（task2-08）：给每条候选打「只有转述」标记
-        import echo
-        echo.annotate(con, r.hits)
-        # 我自己说过的话（「回宿舍再说」这类）不是关于她的事实：稳定地排到她本人的话和她的纠正后面（任务四·步骤1B）
-        echo.demote_say(r.hits)
-    except Exception as e:                                   # noqa: BLE001
-        log(f"转述标注失败：{e}")
-    if not r.hits:
-        # 这一句是整个 hook 最重要的一行：查过了、没有。
-        # 有了它，我就没有理由再凭空说一个听起来对的答案。
-        if EXPLICIT_RECALL.search(text):
-            print("【记忆库】已查，没有可靠记录；别猜，直说想不起来或问她。")
-        tel(r, "skip", "no_hits")
-        log(f"查了没有 | {text[:40]} | 词{r.terms}")
-        return 0
-
-    # ── 当前情境相关性闸（2026-09-19 加，止血版）
-    # 用户框架里的动态显著性公式有「当前情境相似度」「当前目标相关性」两项，
-    # 之前一项都没做：retrieve 的分数主要是激活度，跟她眼下在说什么不挂钩。
-    # 实测：问某个功能为什么时有时无，注进来的是一条无关的旧闲聊（0.947 分）；
-    # 让查某个模型的摘要，注进来的是另一个无关的游戏话题（只因为都带同一个词）。
-    # 好坏两类分数混在 0.7~1.0 里，按分数切不开。
-    # 所以按她这句话里的指向性词来判：记录里至少要出现其中两个（她只给了一个就要那一个）。
-    # 路由切出来的碎片词（"天晚上""知道变通"）不算，只认 DISTINCTIVE 抓到的。
-    # 这是止血，正式的路由按框架第一步 fork BMAM 再做。
-    # 专名／地名／日期一个就够；「记忆库」「flash」这种话题词、英文词要凑够两个。
-    def relevant(h):
-        return keyword_relevant(marks, h.get("content") or "")
-    # 先让模型判（BMAM 的前额叶精排，见 engram/rerank.py）：要不要翻旧账、每条对不对得上。
-    # 7 分以上才算对得上，按分排。模型挂了、超时了，才退回上面那道关键词闸。
-    how = "关键词闸"
-    judge_started = time.perf_counter()
-    try:
-        from rerank import judge
-        j = judge(search_text, [echo_prefix(h) + (h.get("content") or "") for h in r.hits])
-    except Exception:                                        # noqa: BLE001
-        j = None
-    # Cache existing ordinary-hook judgments for zero-extra-API offline replay.
-    try:
-        from retrieve import Step
-        r.steps.append(Step("judge_scores", len(j.get("scores", [])) if j else 0, 0.0, False, False,
-                            json.dumps({"need": j.get("need") if j else None,
-                                        "scores": j.get("scores", []) if j else [],
-                                        "rerank_attempts": 1,
-                                        "rerank_ms": round((time.perf_counter() - judge_started) * 1000, 3)}, ensure_ascii=False)))
-    except Exception:
-        pass
-    if j is not None:
-        forced = [
-            i for i, h in enumerate(r.hits)
-            if deterministic_relevance(search_text, h.get("content") or "")
-        ]
-        how = "模型精排"
-        # 2026-10-18 正则兜底：她明说「还记得/之前/上次」时，模型判不用翻也不算数。
-        #   当天漏过一次：「你还记得之前说的建个相册吗」被判 rerank_no_need。
-        explicit = bool(EXPLICIT_RECALL.search(text))
-        if not j["need"] and not forced and explicit:
-            how = "模型精排+明确回忆兜底"
-            scored = sorted(zip(j["scores"], range(len(r.hits))), reverse=True)
-            forced = [i for sc, i in scored if sc >= 5][:3]
-        if not j["need"] and not forced:
-            tel(r, "skip", f"rerank_no_need:{len(r.hits)}")
-            log(f"模型判不用翻旧账 | {text[:40]} | {len(r.hits)}条")
-            return 0
-        if forced:
-            how = "模型精排+高精度兜底"
-            on_topic = [r.hits[i] for i in forced]
-        else:
-            # 只有转述的排序 × 1/3（阈值仍按模型原分，被明确问到的转述照样能进，只是排在本人的话后面）
-            scored = sorted(zip(j["scores"], range(len(r.hits))),
-                            key=lambda t: (t[0] * (ECHO_W if (r.hits[t[1]].get("echo_from")
-                                                              or r.hits[t[1]].get("assistant_say")) else 1.0),
-                                           t[0], t[1]), reverse=True)
-            on_topic = [r.hits[i] for sc, i in scored
-                        if sc >= 7 and entity_compatible(
-                            search_text, r.hits[i].get("content") or "")]
-    else:
-        on_topic = [h for h in r.hits
-                    if (relevant(h) or deterministic_relevance(
-                        search_text, h.get("content") or ""))
-                    and entity_compatible(search_text, h.get("content") or "")] if marks else []
-    on_topic = filter_pinned_by_relevance(search_text, on_topic, r.hits, j)
-    # 离线精排：明确追问旧事且只有一条直接匹配的用户记录，仍走后续归属和脱敏检查。
-    if (CODEX_SCOPE and j is None and not on_topic and len(r.hits) == 1
-            and len(marks) == 1 and marks[0] in persona.TOPIC_TERMS
-            and re.search(r"还记得|记不记得|上次|上回|之前|以前", text)):
-        only = r.hits[0]
-        body = only.get("content") or ""
-        if (only.get("subject") == persona.USER and only.get("status") in ("candidate", "confirmed")
-                and not any(only.get(k) for k in ("echo_from", "assistant_say", "self_note", "user_pinned"))
-                and marks[0] in text and marks[0] in body and entity_compatible(search_text, body)):
-            on_topic = [only]
-            how = "明确追问·唯一主题命中"
-    if not on_topic:
-        if EXPLICIT_RECALL.search(text):
-            print(persona.get("ENGRAM_MISS_HINT") or "【记忆库】没勾到。她在说旧事：先自己翻（聊天原始记录、会话存档、engram evidence），翻不到再说想不起来或问她，别猜。")
-        tel(r, "skip", f"off_topic:{len(r.hits)}")
-        log(f"查到但不相关，不注（{how}） | {text[:40]} | 指向词{marks} | {len(r.hits)}条")
-        return 0
-
-    return _inject(con, r, text, on_topic, how, used_context, tel)
+    return run_recall(data, text)
 
 
 def _inject(con, r, text, on_topic, how, used_context, tel) -> int:
@@ -800,22 +622,10 @@ def _inject(con, r, text, on_topic, how, used_context, tel) -> int:
     chosen = hits[:MAX_HITS]
     newer_of: dict = {}
     try:
-        from concurrent.futures import ThreadPoolExecutor
-        from newer import superseded_by
         for h in chosen:                                     # 库里已有「可能过时」标记的，直接用，不再调模型
             n = h.get("stale_new")
             if n and n["ext_id"] not in {c["ext_id"] for c in chosen}:
                 newer_of[h["ext_id"]] = n
-        todo = [h for h in chosen if h["ext_id"] not in newer_of]
-        with ThreadPoolExecutor(max_workers=len(todo) or 1) as ex:
-            futs = {h["ext_id"]: ex.submit(superseded_by, con, h) for h in todo}
-            for k, f in futs.items():
-                try:
-                    n = f.result(timeout=8)
-                except Exception:                            # noqa: BLE001
-                    n = None
-                if n and n["ext_id"] not in {c["ext_id"] for c in chosen}:
-                    newer_of[k] = n
     except Exception as e:                                   # noqa: BLE001
         log(f"新旧比对失败：{e}")
     budget = MAX_CHARS + (200 if newer_of else 0)
@@ -900,18 +710,72 @@ def has_direct_entity(text: str) -> bool:
         return False
 
 
-def main_v2(data: dict, text: str) -> int:
-    """召回改造路径（开关 ENGRAM_RECALL_V2，默认关）。四层：专名直通 → 每轮 FTS+向量 → 池≤20 精排 → ≤2 条注入。
-    规则路由（Router / 无指向性词 / QUESTION）不再有否决权；寒暄由精排 need=false 拦。
-    只读不写（除遥测）；任何异常静默退出，跟旧路径一样。"""
-    sys.path.insert(0, ENGRAM)
-    try:
-        import recall_flow as RF
-        from retrieve import Result, Step, log_recall
-        from store.store import connect
-    except Exception as e:                                   # noqa: BLE001
-        log(f"v2 import 失败：{e}")
+def adaptive_recall(con, clean, ctx, explicit, housing, tel):
+    """Prefer specific lexical matches. Reserve inference for historical questions."""
+    import recall_flow as rf
+    from integrations.dreaming import HISTORY, HOUSING, GREETING, correction
+    from integrations.nightly_memory import LIVE
+    from retrieve import Result
+    historical = bool(HISTORY.search(clean))
+    if correction(clean) or (housing and HOUSING.search(clean) and not historical):
         return 0
+    if GREETING.fullmatch(clean):
+        return 0
+
+    def compatible(q, c):
+        return entity_compatible(q, c) and owner_compatible(q, c) and not (
+            housing and not historical and HOUSING.search(c))
+
+    def valid(h):
+        c = h.get("content") or ""
+        if not compatible(clean, c) or h.get("assistant_say") or h.get("echo_from"):
+            return False
+        if not historical and (h.get("stale_by") or h.get("stale_new") or h.get("superseded_by")):
+            return False
+        return con.execute(f"SELECT 1 FROM facts f WHERE f.ext_id=? AND {LIVE}",
+                           (h["ext_id"],)).fetchone() is not None
+
+    marks = distinctive_terms(clean)
+    grams = _cjk_bigrams(clean) - {"我的","什么","怎么","之前","记得","那个","现在","还是"}
+
+    def strong(h):
+        c = h.get("content") or ""
+        return (any(t in clean and t in c for t in h.get("entity_terms", []) if len(t) >= 2)
+                or keyword_relevant(marks, c)
+                or any(len(t) >= 3 and t.lower() in c.lower() for t in marks)
+                or len(grams & _cjk_bigrams(c)) >= 3)
+
+    deep = historical or bool(re.search(r"追溯|翻记录|哪一?年|哪一?天|什么时候|具体怎么说", clean))
+    if deep:
+        from rerank import judge
+        flow = rf.recall(con, clean, ctx, judge=judge, explicit=True, compat=compatible,
+                         forced_fn=deterministic_relevance, use_rewrite=rf.rewrite_on())
+        pool, chosen, tier = flow.pool, [h for h in flow.selected if valid(h)], "深度"
+        if not chosen and flow.model_need is None:
+            chosen = [h for h in pool if strong(h) and valid(h)]
+    else:
+        ents = rf.ENT.match(con, clean)
+        pool = rf.build_pool(con, clean, [], ents, [], local_only=True)
+        chosen = [h for h in pool if strong(h) and valid(h)]
+        tier = "本地"
+        if not chosen and (explicit or QUESTION.search(clean)):
+            tier = "混合"
+            pool = rf.build_pool(con, clean, ctx, ents, [])
+            chosen = [h for h in pool if (strong(h) or float(h.get("vec_sim") or 0) >= .78)
+                      and valid(h)]
+    r = Result(True, depth="deep" if deep else "light", task_type=tier+"召回",
+               mode="hybrid", hits=pool, reason=tier)
+    if not chosen:
+        if explicit:
+            print("【记忆库】已查，没有可靠记录；别猜，直说想不起来或问她。")
+        tel(r, "skip", tier + ":no_reliable_hit")
+        return 0
+    return _inject(con, r, clean, chosen[:MAX_HITS], tier, False, tel)
+
+
+def run_recall(data, text):
+    import recall_flow as RF
+    from store.store import connect
     clean = RF.clean_message(strip_wrappers(text))
     if not clean:
         log(f"不查 | {text[:40]} | 服务器任务/纯包装，不是她的话")
@@ -923,6 +787,15 @@ def main_v2(data: dict, text: str) -> int:
         log(f"v2 连库失败：{e}")
         return 0
 
+    try:
+        return _connected(con, data, text, clean, ctx)
+    finally:
+        con.close()
+
+
+def _connected(con, data, text, clean, ctx):
+    import recall_flow as RF
+    from retrieve import log_recall
     def tel(r, decision, reason, selected=None):
         try:
             rid = log_recall(con, clean, r, decision=decision, reason=reason, selected=selected)
@@ -931,41 +804,9 @@ def main_v2(data: dict, text: str) -> int:
         except Exception as e:                               # noqa: BLE001
             log(f"遥测失败：{e}")
 
-    marks = distinctive_terms(clean)
     explicit = bool(EXPLICIT_RECALL.search(clean) or HYBRID_RECALL.search(clean))
 
-    try:
-        from rerank import judge
-        pinned = pinned_candidates(con, clean)
-        # Serein：精排失败不回退关键词闸（不再传 fallback_gate）
-        import flags
-        full_on = flags.on("RECALL_V2")
-        compatibility = (lambda q, c: entity_compatible(q, c) and owner_compatible(q, c)) if full_on else entity_compatible
-        f = RF.recall(con, clean, ctx, extra=pinned, judge=judge, explicit=explicit, compat=compatibility,
-                      forced_fn=deterministic_relevance, full_on=full_on)
-    except Exception as e:                                   # noqa: BLE001
-        log(f"v2 召回失败：{e}")
-        return 0
-    r = Result(True, depth="deep", terms=[e["term"] for e in f.entities] or list(marks), task_type="召回v2",
-               hits=f.pool, mode="hybrid", reason=f.how)
-    r.steps.append(Step("flow", len(f.pool), 0.0, False, False,
-                        (json.dumps({"calls": f.calls, "timings_ms": f.timings}, ensure_ascii=False) + "；" + "；".join(f.trace))[:300]))
-    # Cache ordinary live judgments for future zero-extra-call replay, not fact writes.
-    r.steps.append(Step("judge_scores", len(f.pool), 0.0, False, False,
-                        json.dumps({"scores": f.judge_scores, "need": f.model_need}, ensure_ascii=False)))
-    if not f.pool:
-        if explicit:
-            print("【记忆库】已查，没有可靠记录；别猜，直说想不起来或问她。")
-        tel(r, "skip", "no_hits")
-        log(f"查了没有 | {text[:40]} | v2")
-        return 0
-    if not f.selected:
-        if explicit:
-            print(persona.get("ENGRAM_MISS_HINT") or "【记忆库】没勾到。她在说旧事：先自己翻（聊天原始记录、会话存档、engram evidence），翻不到再说想不起来或问她，别猜。")
-        tel(r, "skip", f"v2:{f.how}:{len(f.pool)}")
-        log(f"v2 不注（{f.how}） | {text[:40]} | {'；'.join(f.trace)[:120]} | {len(f.pool)}条")
-        return 0
-    return _inject(con, r, text, f.selected, "v2:" + f.how, bool(ctx), tel)
+    return adaptive_recall(con, clean, ctx, explicit, data.get("_housing"), tel)
 
 
 if __name__ == "__main__":

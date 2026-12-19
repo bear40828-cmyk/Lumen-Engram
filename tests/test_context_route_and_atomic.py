@@ -52,9 +52,9 @@ class ContextRouteRanking(unittest.TestCase):
             r = retrieve.retrieve(self.con, q)
         return [h["subject"] for h in r.hits], r
 
-    def test_flag_off_is_unchanged_and_no_hint(self):
+    def test_infer_subject_by_default(self):
         subs, r = self.subjects({})
-        self.assertIsNone(r.who_hint)
+        self.assertEqual(r.who_hint, U)
         self.assertEqual(sorted(subs), sorted([C, U]))
 
     def test_flag_on_prefers_users_fact_without_dropping(self):
@@ -217,14 +217,14 @@ class AtomicRun(unittest.TestCase):
         with mock.patch.dict(os.environ, OFF, clear=True), mock.patch("store.store.connect",
                                                                      side_effect=AssertionError("no connect")), redirect_stdout(buf):
             self.assertEqual(SA.main(["--db", "/nonexistent.db"]), 0)
-        self.assertIn("已关闭", buf.getvalue())
+        self.assertIn("--offline-copy", buf.getvalue())
         with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
             SA.main([])                       # 没给 --db 直接报错：不会默认连到正式库
 
     def test_flags_default_off(self):
         import flags
-        self.assertFalse(flags.DEFAULTS["ATOMIC_SPLIT"])
-        self.assertFalse(flags.DEFAULTS["CONTEXT_ROUTE"])
+        self.assertNotIn("ATOMIC_SPLIT", flags.DEFAULTS)
+        self.assertNotIn("CONTEXT_ROUTE", flags.DEFAULTS)
 
 
 if __name__ == "__main__":
