@@ -1,349 +1,211 @@
 # Lumen Engram · 长明
 
-**给长期对话助手用的本地记忆系统。** Lumen 把聊天原文、从中挑出的记忆、当前任务和跨窗口交接分别保存。你可以在命令行里查一句话的出处，也可以让客户端在回答前自动取回相关线索。
+**Lumen 是一个为长期对话设计的本地记忆系统。** 它让助手在新窗口接上最近的进展，在需要时找回久远的细节，也让你能查清一条记忆来自哪次对话、说话人是谁。
 
-假设你上周说过“星河项目用青色标记待验收的任务”，今天在新窗口问“星河里青色是什么意思？”你希望助手能找到那条约定。下个月改用橙色，你还需要知道旧说法从哪来、何时变了、哪条值得继续用。这个仓库提供从保存原话到检查、修正和撤回记忆的工具。
+记忆有明有暗。随着时间推移，一件事可以从近况里淡出，原话仍然留在库里。
 
-[本地试跑](#本地试跑) · [导入历史记录](#导入历史记录) · [配置模型](#配置模型) · [蒸馏与验收](#蒸馏与验收) · [接入客户端](#接入客户端) · [功能设置](#功能设置) · [整理和撤回](#整理和撤回) · [排查问题](#排查问题)
+Lumen 把近期背景和长期记录分开管理。新信息能改变助手对当下的判断，同时保留过去的经历。你可以查看依据、纠正错误，也可以决定哪些内容还值得带进下一次对话。
 
-## 先选一条路线
+[记忆机制](#记忆机制) · [安装](#安装) · [接入助手](#接入助手) · [日常设置](#日常设置) · [历史导入](#历史导入) · [模型与数据边界](#模型与数据边界) · [维护与恢复](#维护与恢复) · [验证与排查](#验证与排查)
 
-| 你想做什么 | 从哪里开始 | 需要外部模型吗 |
-|---|---|---|
-| 试一下本地记忆检索 | 用下面的星河示例建库、查原文、验证去重 | 不需要 |
-| 整理已有的聊天导出 | 先预览，再选仅存档或提取候选记忆 | 解析、存档不需要，模型蒸馏需要 |
-| 让 Codex、Claude Code 或 DeepSeek Harness 带着记忆回答 | 先确认库里有可检索的事实，再接对应的钩子 | 取决于精排、改写和向量配置 |
-| 让助手主动查库、追溯证据、记下当前任务 | 启动 [MCP 服务](mcp_server.py) | 基本查库不需要 |
-| 人工检查、收起或恢复旧记忆 | 使用 [Obsidian 导出](maintenance/obsidian_export.py) 和 [回收站](maintenance/trash.py) | 不需要 |
+## 记忆机制
 
-**适合个人或单一身份使用。** 数据默认保存在项目目录的 SQLite 数据库里。多个客户端指向同一份库，会共享记忆和重复注入冷却记录。需要互相隔离的身份应使用不同的目录、数据库、配置和交接文件。
+### 不同时间尺度的记忆
 
-## 本地试跑
+| 层次 | 保留的内容 | 如何进入对话 |
+| --- | --- | --- |
+| 工作记忆 | 当前目标、在办事项和话题 | 助手通过 MCP 读取、更新和结束任务 |
+| 近期记忆 | 近况、变化、尚未聊完的话题、明确纠正和用户直接表达的感受 | 在新窗口首轮提供一份简短背景 |
+| 长期记忆 | 有出处的经历、偏好、决定、约定和规则 | 根据当前问题检索相关条目 |
+| 原始证据 | 消息正文、说话人、来源位置、发生时间和采集时间 | 核对记忆、追溯出处、重新整理时读取 |
 
-目标是用一条虚构笔记验证完整的本地检索过程。先在新克隆的目录操作，已有数据库的用户可以直接看[导入历史记录](#导入历史记录)。以下命令都从仓库根目录运行。
+主库采用 SQLite。`evidence` 保存原话，`facts` 保存可单独检索的记忆，`fact_evidence` 记录二者的关系。一条记忆可以有多份证据，同一段对话也可以支持多条记忆。
 
-### 1. 安装环境
+**说话人、记忆描述的对象和确认状态分别记录。** 助手提出的建议、用户亲口表达的偏好、双方确认的约定，需要不同的证据。Lumen 在抽取和写入时核对归属，在召回时识别转述，降低模型反复引用自己的说法、最终把它当成用户事实的风险。
 
-使用 Python 3.10 或更高版本，SQLite 需要支持 FTS5 及其 trigram 分词器。PyYAML 用来读取规则表，NumPy 用于向量和聚类。图形面板需要 Tk，DSH 原生插件测试还需要 Node.js。
+### Dreaming · 跨窗口的近期记忆
+
+Dreaming 在对话结束后整理最近发生的事。它以客户端、工作目录和会话身份划分范围，同一范围内的多个窗口可以共同更新一份摘要。切换窗口后，助手可以在收到第一条真人消息时获得近期背景，无需用户先说出检索关键词。
+
+**Dreaming 默认关闭。** 开启后，后台整理会调用 DeepSeek Flash 并产生费用。新窗口读取已有摘要时不会再次调用整理模型。
+
+| 环节 | 当前实现 |
+| --- | --- |
+| 触发 | 原生采集完成后等待约 5 分钟，合并期间新增的内容。每份安装按本地自然日最多尝试一次 |
+| 输入 | 上次摘要和最近 14 天内尚未处理的用户原话。每批最多扫描 100 条，原话合计不超过 12,000 字 |
+| 输出 | 最多 8 项，每项最多 90 字，关联来源编号、日期和内容指纹。摘要与处理进度保存在 `.lumen-hooks/dreaming.sqlite` |
+| 更新 | 有合适的新材料才调用模型。调用失败或输出校验失败时保留原摘要和进度，等待后续触发 |
+| 淡出 | 读取时重新检查来源和时效。超过 14 天的条目退出近期摘要，原始证据继续保留 |
+
+摘要独立于长期事实，模型生成的归纳不会自动获得「已确认」状态。助手答复、工具输出和历史导入队列不参与这条后台整理流程。
+
+开场时，Lumen 还会优先提供近期明确的更正。开启 Dreaming 后，可同时带入同一范围内最多 3 条已确认的置顶事实。没有这些背景时，原生交接可以读取同一范围内上一个窗口最近 4 条对话，限 14 天内、合计 1,200 字。交接摘录保留双方的说话人标签。
+
+### 分级召回
+
+Lumen 在用户提交消息时判断是否需要访问长期记忆。常见问候和简单应答可以跳过检索。其余消息按内容选择检索深度。
+
+- **本地检索**使用 SQLite FTS5、中文双字与三字匹配、专名索引。已有明确命中时，直接使用本地结果。
+- **混合检索**在提问或要求回忆、且本地匹配不足时补充向量结果，合并不同来源的候选。
+- **深度检索**处理历史时间、原话和事件细节等追问。根据模型配置按需改写查询、精排候选。
+
+自动召回会检查说话人归属、有效状态、过时标记和近期重复注入，每轮最多附带两条长期记忆。近期摘要和窗口交接另计。命令行与 MCP 支持主动查询，不受自动注入条数的限制。
+
+### 纠正与时间变化
+
+过去成立的内容，今天可能已经改变。Lumen 在两个时间点处理这类变化。
+
+**对话当下**，原生适配器在本地检查当前消息和近期短消息中的明确纠正。对能识别的现居变化，询问当前住址时优先提供最新用户原话，并抑制冲突的旧住址。这个过程无需等待 Dreaming。当前规则只覆盖部分表达，无法识别所有领域的纠正。
+
+**长期整理时**，切片蒸馏可以调用配置好的模型判断新旧记录是否描述同一件事。初判命中的冲突可交给第二个模型复核。自动流程给旧记录加上「可能过时」标记，保留原文和历史状态。Codex 与 DSH 的原生本地提取不会触发这条模型比对流程。
+
+`candidate` 表示待核，仍可能被召回。`confirmed` 表示已确认。`uncertain`、`superseded` 和 `invalid` 分别用于存疑、已有替代和失效的记录。来源校验可以确认依据在哪里，记忆是否准确、是否仍然适用，还需要结合原文和时间判断。
+
+## 安装
+
+需要 Python 3.10 或更高版本，以及支持 FTS5 和 trigram 的 SQLite。图形设置面板使用 Tk。以下命令从仓库根目录运行。
+
+```sh
+git clone https://github.com/bear40828-cmyk/Lumen-Engram.git
+cd Lumen-Engram
+```
 
 **Windows PowerShell**
 
 ```powershell
-git clone https://github.com/bear40828-cmyk/Lumen-Engram.git
-cd Lumen-Engram
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 python -m pip install PyYAML numpy
 ```
 
-如果终端不允许激活脚本，后续命令里的 `python` 可以直接换成 `.\.venv\Scripts\python.exe`。Windows 双击入口使用系统 PATH 里的 `python.exe`，需要指定虚拟环境时请从终端运行对应的 Python 文件。
-
-**Linux / macOS**
+**macOS / Linux**
 
 ```sh
-git clone https://github.com/bear40828-cmyk/Lumen-Engram.git
-cd Lumen-Engram
 python3 -m venv .venv
 . .venv/bin/activate
 python -m pip install PyYAML numpy
 ```
 
-### 2. 用一条笔记验证检索
-
-这一步不需要创建 `.env`。先检查空库，再在 `imports/` 下生成一条 UTF-8 示例笔记。创建示例用的是独占写入，已有同名文件时会停止。
+初始化本地数据库并检查状态。
 
 ```sh
 python recall.py --stats
-python -c "from pathlib import Path; p=Path('imports/demo.md'); p.parent.mkdir(exist_ok=True); p.open('x',encoding='utf-8').write('- 星河项目用青色标记待验收的任务。')"
-python import_records.py --source md imports/demo.md --bank demo --dry-run
-python import_records.py --source md imports/demo.md --bank demo
-python recall.py 星河 --why
+python recall_switch.py status
 ```
 
-第一次运行 `--stats` 会初始化 `engram.db`。预览应显示“新增待核记忆 1”。正式导入后，检索结果中应能看到下面几个字段，文件名和排序分数可能不同。
+首次运行会创建 `engram.db`。空库的证据和事实数量为零，自动召回总开关默认显示 `on`。此时尚未向客户端注册钩子，也没有开始采集。建库、笔记导入和本地关键词检索无需 API 密钥。
 
-```text
-星河项目用青色标记待验收的任务。
-import:demo｜candidate 置信0.40
-出处· …:md:demo:1
-原文：星河项目用青色标记待验收的任务。
-```
+## 接入助手
 
-再执行一次带 `--dry-run` 的导入命令，应看到“记忆重复 1”。这同时验证了来源分组、候选写入、全文检索和去重。`import:demo` 表示这是一份外部笔记，不能据此认定用户在聊天中亲口说过这句话。
+Lumen 提供两种接入方式。**Hook** 在客户端指定的时机自动补充上下文。**MCP** 把检索、追溯和维护能力交给助手主动调用。两者可以配合使用，同一客户端只需注册一个逐轮召回入口。
 
-### 3. 看懂不同的查询结果
+| 客户端 | 入口 | 支持范围 |
+| --- | --- | --- |
+| Codex 桌面版与本地 CLI | [项目钩子](integrations/setup_hooks.py) | 自动召回、原生采集、首轮交接、Dreaming |
+| DeepSeek Harness | [DSH 原生插件](integrations/dsh-lumen.mjs) | 标准主会话支持原生采集和交接，读取压缩会话需要 `zstandard` |
+| Claude Code | [逐轮召回](hooks_engram_recall.py) · [窗口交接](hooks_handoff_inject.py) | 可读取交接笔记，历史 JSONL 另走采集和切片蒸馏 |
+| 支持 stdio MCP 的客户端 | [本地 MCP 服务](mcp_server.py) | 主动查询、展开证据、管理任务与记忆 |
+| 仅支持远程 MCP 的网页或手机端 | 需另行部署可访问的远程服务 | 能力取决于服务端开放的工具，连接 MCP 本身不会触发本地首轮注入 |
 
-```sh
-python recall.py --stats
-python recall.py 星河 --why -n 5
-python cards.py --build
-python recall.py --auto "还记得星河项目的颜色约定吗？"
-python recall.py --pinned
-```
+### Codex 项目钩子
 
-- `--stats` 分别统计证据、各状态的事实、有效事实和钉住的记忆。重复导入或多条原话共同支持一件事时，这些数字不会一一对应。
-- 关键词查询适合核对原文，中文尽量用两个字以上。`--why` 展示证据定位符。用 `--who user` 可限定用户本人，但会漏掉示例中 `import:demo` 这种独立来源。
-- `python cards.py --build` 在本地建立检索卡片和索引。新库首次使用 `--auto` 或 MCP 卡片检索前先运行一次。添加新事实后可用 `python -m derive_repair --apply` 补齐缺少的卡片、分类和属性映射。
-- `--auto` 展示路由、检索卡片和展开结果，也可能记录查询或访问。实际钩子还会做相关性筛选、冷却和输出控制。命令行查得到一条记录，不保证每次对话都会注入它。
-
-## 数据在库里如何流转
-
-```mermaid
-flowchart LR
-    A[聊天或采集文件] --> B[原话证据]
-    B --> C[切片与选句]
-    C --> D[核对来源和说话人]
-    D --> E[待核事实]
-    F[Markdown 笔记或 mem0] --> G[外部来源与二手证据]
-    G --> E
-    E --> H[有效事实检索]
-    H --> I[排序与相关性判断]
-    I --> J[回答前注入线索]
-    E --> K[人工检查与纠正]
-    K --> H
-```
-
-| 层次 | 保存什么 | 什么时候用 |
-|---|---|---|
-| 原话证据 `evidence` | 消息正文、说话人、来源、发生时间和采集时间 | 复核原文、重做提取、定位归属错误 |
-| 事实 `facts` | 一条可以单独检索的候选、确认项或历史版本 | 回答过去发生的事、偏好、决定和操作约定 |
-| 证据关系 `fact_evidence` | 哪些原话支持哪条事实 | 一条事实有多个来源时逐一核对 |
-| 工作记忆 [working.py](working.py) | 当前目标、在办事项、对话话题 | 延续手头的任务，减少把临时进度当成长久偏好的机会 |
-| 交接与夜间快照 | 上个窗口的摘要、未完成事项或最近归纳的候选 ID | 新会话开场时补充背景 |
-
-`candidate` 表示待核，仍可能参与召回。`confirmed` 表示已确认。正常的 `live_facts` 视图只纳入未结束的这两类记录。`uncertain`、`superseded` 和 `invalid` 分别用于存疑、已有替代和失效记录。原话是否已核对、事实是否已确认、某个助手是否认同，是三件不同的事。
-
-## 导入历史记录
-
-先看输入的**内容结构**。尤其要区分 Markdown 笔记和以 Markdown 排版的聊天记录。
-
-| 输入 | `--source` | 导入行为 |
-|---|---|---|
-| ChatGPT 导出 ZIP 或会话 JSON | `chatgpt` | 选当前对话分支，跳过隐藏消息、工具内容和非文本部分 |
-| Claude 会话导出 | `claude` | 读取 `chat_messages`，保留用户和助手的区别 |
-| 每行一条消息 | `jsonl` | 按 `role` 和 `content` 解析，助手身份需显式指定 |
-| 已整理的 Markdown 笔记 | `md` | 按列表项或段落生成外部待核记忆，用 `--bank` 标注来源 |
-| mem0 导出的记忆 | `mem0` | 作为二手资料处理，保留来源和较低的置信度上限 |
-
-### 从真实聊天中取一小批
-
-下面以 ChatGPT 导出为例。将 `export.zip` 换成自己的导出文件路径，最好把原始导出放在仓库外。先用独立的 `trial.db`，预览与写入使用同一组参数。
-
-```sh
-python import_records.py --source chatgpt export.zip --db trial.db --archive-dir imports/trial --limit 20 --dry-run
-python import_records.py --source chatgpt export.zip --db trial.db --archive-dir imports/trial --limit 20
-python -m extract.distill_slice --db trial.db --plan
-```
-
-此时增加的是**证据**。即使显示“新增证据 20”，也可能没有任何新事实。`recall.py` 默认打开项目的 `engram.db`，不会自动转去查询 `trial.db`。要检查试验库，可直接运行下面的本地统计。
-
-```sh
-python -c "import sqlite3; c=sqlite3.connect('file:trial.db?mode=ro',uri=True); print(c.execute('SELECT source_actor, count(*) FROM evidence GROUP BY source_actor').fetchall()); print(c.execute('SELECT status, count(*) FROM facts GROUP BY status').fetchall())"
-```
-
-- **只存档**用 `--archive-only`。记录以 `external` 写入，切片蒸馏跳过它。相同消息重复导入不会自动从存档转成普通聊天。
-- **只选用户发言**用 `--user-only`。这能减少外发量，也可能丢掉理解“就按第二个来”所需的上下文。
-- **按时间筛选**用 `--since` 和 `--until`。起点包含，终点不包含，按 UTC 处理。启用日期过滤时，没有有效时间戳的消息会被跳过。
-- **限制数量**时，`--limit` 在筛选后、去重前计数。反复指定 20 会再次检查同一批，不会自动翻到下一页。它也不限制蒸馏命令能处理的已有积压。
-
-### 聊天被保存成了 Markdown
-
-如果文件里反复出现 `**You:**` 和 `**ChatGPT:**`，直接用 `--source md` 会拆散对话。优先使用平台原始导出，或先按说话人标记转换为 JSONL。连续两条消息可能来自同一个人，不能靠奇偶行猜角色。
-
-```jsonl
-{"conversation_id":"river","id":"m01","role":"user","content":"星河项目用青色标记待验收的任务。"}
-{"conversation_id":"river","id":"m02","role":"assistant","content":"要不要把已验收的任务标成绿色？"}
-{"conversation_id":"river","id":"m03","role":"user","content":"绿色先不定。"}
-```
-
-```sh
-python import_records.py --source jsonl chat.jsonl --assistant-actor gpt --db trial.db --dry-run
-```
-
-保留稳定的会话 ID 和消息 ID，跨行正文按 JSON 字符串转义。原消息时间缺失时省略 `timestamp`。上例可以支持“待验收用青色”，不能支持“已验收用绿色”。建议先抽查换行、分支、附件引用和角色，再正式写入。详细规则见 [导入指南](importers/IMPORT.md)。
-
-## 配置模型
-
-初始化、导入、按关键词查事实和核对出处可以在本地完成。**切片蒸馏需要能返回 JSON 的聊天模型**。没有可用的抽取路由时，`--apply` 会提示“没配模型路由，退出”，证据仍留在库里。
-
-### 文件分工
-
-| 文件 | 内容 | 设置时机 |
-|---|---|---|
-| [persona.env.example](persona.env.example) → `persona.env` | 用户和各助手的内部标签、显示名、别名、会话目录 | 导入前先定好内部标签，已有数据时改显示名即可 |
-| [.env.example](.env.example) → `.env` | 模型服务地址、密钥、用途分配和功能开关 | 需要联网处理或调整功能时配置 |
-| [keys.yaml](keys.yaml) → `keys.local.yaml` | 属性名称、单值或多值规则以及新旧冲突策略 | 有自定义属性时再配置，这个文件不存 API Key |
-| `.lumen-hooks/` | 本机开关状态、接入日志、开场去重记录 | 由工具按需创建，不能随源码公开 |
-
-新安装可以复制模板。**已有配置请只补缺项**。下列命令在目标文件存在时会跳过它。
-
-```sh
-python -c "from pathlib import Path; import shutil; [shutil.copyfile(f+'.example',f) for f in ('.env','persona.env') if not Path(f).exists()]"
-```
-
-示例文件默认关闭采集、Dreaming 和助手写入。第一次只想试蒸馏，也可以直接新建 `.env`，只写下面几项。把示意地址和模型名替换成服务商提供的实际值，主路由填写完整的 Chat Completions 地址。
-
-```dotenv
-DIGEST_BASE_URL=https://api.example.com/v1/chat/completions
-DIGEST_API_KEY=your-local-key
-EXTRACT_MODEL=your-json-model
-```
-
-`EXTRACT_MODEL` 只指定抽取用途。填写 `DIGEST_MODEL` 后，未单独指定模型的其他用途也可能使用它。可用仅输出布尔值的命令确认路由配置是否齐全，这一步不发请求，也不验证余额和模型权限。
-
-```sh
-python -c "import llm; print(bool(llm.routes_for('extract')))"
-```
-
-### 哪些内容可能离开电脑
-
-| 操作 | 可能发送的内容 | 配置位置 |
-|---|---|---|
-| 聊天蒸馏、新旧比对 | 待处理消息、候选事实和相关旧记录 | TIMELINE_MODEL、`EXTRACT_MODEL`、`TIMELINE_CONFIRM_MODEL` |
-| 问句改写、聊天模型精排 | 查询、部分近期对话和备选记忆 | `REWRITE_MODEL`、`RERANK_MODEL`、`RERANK_FLASH_MODEL` |
-| 交叉编码器评测 | 查询及候选文本 | `XRERANK_URL`、`XRERANK_API_KEY`、`XRERANK_MODEL` |
-| 向量检索 | 建索引的文本或检索词 | `CF_ACCOUNT_ID`、`CF_API_TOKEN` |
-| 跨窗口补写、夜间归纳 | 选取的历史对话或相近记忆 | `HANDOFF_MODEL`、`CLUSTER_MODEL` |
-
-主路由与备用路由的选择见 [llm.py](llm.py)。配置 `FALLBACK_BASE_URL`、`FALLBACK_API_KEY` 和 `FALLBACK_MODEL` 后，可重试的失败可能让请求转发给备用服务商。只允许使用一家服务商时，将备用配置留空。聊天接口可用也不能证明同一服务商支持向量或精排接口。
-
-[redact.py](redact.py) 会处理常见密钥格式，不能保证识别姓名、地址和所有敏感信息。自动召回还会把选中的记忆交给当前客户端。只想离线整理时，使用预览、仅存档和本地关键词查询，并检查是否已有后台任务。
-
-## 蒸馏与验收
-
-蒸馏的作用是从一批对话里挑出以后值得翻看的内容。以下命令沿用前面的试验库。想让用量记录也与正式库隔离，可在专用终端把环境变量 `ENGRAM_DB` 设为试验库绝对路径。若要隔离全部文件和日志，请直接使用单独的项目副本。
-
-```sh
-python -m extract.distill_slice --db trial.db --plan
-python -m extract.distill_slice --db trial.db --audit
-```
-
-`--plan` 不调用模型。确认目标库、模型和待处理范围后，再执行下面的写入命令。运行时可能产生费用。
-
-```sh
-python -m extract.distill_slice --db trial.db --apply
-python -m extract.distill_slice --db trial.db --audit
-```
-
-### 为什么有些消息还在等待
-
-[切片处理器](extract/distill_slice.py) 按来源路径维护进度。首次正常导入聊天时，如果库里没有蒸馏基线，导入器会把基线放在新增证据之前。已有基线时保持不变。**在导入之后强制重置基线会跳过尚未处理的旧记录**。已有采集系统只想从现在开始时，才需要在新消息进入前运行 `--init-baseline`。
-
-| 计划状态 | 含义 | 该做什么 |
-|---|---|---|
-| `waiting` | 默认要等会话安静 3 小时 | 稍后重新查看计划 |
-| `due idle` | 已达到安静时间 | 检查数量，再运行蒸馏 |
-| `due cap` | 最早的积压已满 6 小时或消息数达到 300 条 | 可先处理较早部分，保留最近 5 分钟的消息 |
-| `settling` | 已达到批量条件，但还没有足够早的消息 | 等最近消息稳定 |
-| `backoff` | 上次处理失败，正在等待重试 | 用 `--audit` 查失败原因，先修接口或配置 |
-
-原始消息有时间戳时，历史记录可能立即到期。缺失时间戳时，调度可以借用采集时间计算等待时长，导入聊天提取出的事实仍保留未知发生时间。默认每个会话一次最多处理 8 块。一个块的事实、来源、进度和运行记录一起提交。失败会回滚，达到重试上限的块进入死信列表，后面的消息可以继续处理。修复原因后可用 `--dead-retry 编号` 重试指定块。
-
-### 一条评价会被怎样保存
-
-导入聊天使用专门的选句规则。模型提供消息编号、说话人、类型和引文，程序用原始消息重新核对。比如用户说“这个编辑器同步太慢，离线时根本没法干活”，助手建议“以后只用另一个编辑器”。
-
-- 用户对具体工具的体验可以作为 `assessment` 保留。入库类型为 `episodic`，表达当时的评价。不能据此推断用户永久弃用了这款工具。
-- 助手提出的方案不能单凭助手自己的发言记成用户决定。双方达成的约定要有相应证据。导入聊天按单条原句核对，不会把多轮对话拼成一条新的承诺。
-- 引文要能回到指定消息，不能截掉否定和条件。图片引用会从导入选句正文中移除，网址会被替换。长句、带格式的引文、依赖上文的短答也可能被漏掉。
-- 一般采集路径还支持摘要式抽取、数字检查和实体归属检查。导入选句的限制不代表所有历史记忆都曾按同一规则处理。
-
-抽取后建议同时检查三类样本：希望长期保留的约定、容易混淆的两位说话人、应该跳过的临时问题。比较模型时固定同一组证据，分别统计模型提议、通过校验、实际写入和最终查到的数量。返回空列表、接口拒绝和本地过滤是三种不同结果。
-
-## 接入客户端
-
-**自动召回和聊天采集分开配置。** 注册钩子后，客户端可以在回答前查库。要记住接下来的对话，在「功能设置 → 客户端与模型」选定客户端，再到「日常设置」开启自动采集。Codex 读取当前 JSONL，DSH 原生插件读取当前 v4 压缩会话，需要给插件所用的 Python 安装 `zstandard`。每个助手用独立的安装目录与数据库。
-
-采集时在本地提取明确的偏好和决定，助手回复仅作证据。开启自动召回后，新窗口先读取近期记忆。没有摘要时可读取同一身份和工作目录下上个窗口的摘录，最多四条、1200 字、14 天内。详见[客户端接入指南](integrations/HOOKS.md)。
-
-### Codex 桌面与本地 CLI
-
-在 Lumen 根目录运行。下面的 `.` 表示只给当前项目接入。要给另一个项目接入，两个命令都换成同一个已存在的受信目录。
+从 Lumen 安装目录运行。`--workspace .` 会把钩子装到当前仓库。要接入其他项目，请将两条命令中的 `.` 换成目标项目的绝对路径。
 
 ```sh
 python integrations/setup_hooks.py codex --workspace . --trace
 python integrations/setup_hooks.py codex --workspace . --trace --apply
 ```
 
-第一条打印计划，检查解释器和脚本路径。第二条合并目标项目的 `.codex/hooks.json`。已有配置会先备份为 `hooks.json.lumen.bak`，遇到不同的 Lumen 注册项时会要求手动合并。配置文件可能包含本机绝对路径，请留在本地。客户端信任该钩子并重开会话后，使用项目内的真实消息验收。
+第一条预览注册内容，第二条写入项目配置。核对解释器和脚本路径，在客户端信任对应钩子，重新打开项目会话。开启采集后，适配器会核对会话身份、目录和消息时间，读取本轮用户消息与最终答复，跳过工具输出、推理过程和可识别的凭据。
 
-建议在独立测试库放一条独特的事实，提问只提项目名，不在问题里写出答案。观察三处结果：
+其他客户端的安装、工作区限制、夜间快照、日志与回滚步骤见[接入与验收指南](integrations/HOOKS.md)。
 
-1. `hook.log` 说明是否触发检索、是否因相关性或冷却跳过。这里可能含查询片段。
-2. 开启 `--trace` 后，`.lumen-hooks/adapter.log` 记录入口、历史条数和输出段数。`emitted` 大于零表示适配器给出了内容。
-3. 确认客户端实际收到带来源的线索。模型答对一次也可能来自当前对话，因此可以关闭召回，在没有同一段历史的新会话做对照。
+### 本地 MCP 服务
 
-### 其他入口
-
-| 场景 | 入口 | 需要注意 |
-|---|---|---|
-| Claude Code 逐条召回 | [hooks_engram_recall.py](hooks_engram_recall.py) | 将脚本注册为 `UserPromptSubmit`，指定正确的 Python 和项目路径 |
-| Claude Code 窗口切换 | [handoff_build.py](handoff_build.py) 或 [hooks_handoff_inject.py](hooks_handoff_inject.py) | 前者构建交接，后者读取已有笔记。按用途选择 |
-| DeepSeek Harness | [原生插件](integrations/dsh-lumen.mjs) 或 Codex 桥 | 同一个客户端只选一条入口。IM 还需核对绑定和发送者 |
-| Work 手动查库 | [work_recall.py](integrations/work_recall.py) | 从标准输入读取问题，返回检索状态和最多三条线索 |
-| 远端钩子 | [hook_mcp.py](integrations/hook_mcp.py) | 通过受信的专用 MCP 连接调用，远端单独管理库和开关 |
-
-完整参数、DSH 配置、SSH 示例、开场补偿和撤销步骤见 [客户端接入指南](integrations/HOOKS.md)。
-
-### MCP 工具与工作记忆
-
-将 MCP 客户端的 stdio 命令设为当前虚拟环境的 Python，参数为 `mcp_server.py` 的绝对路径。工作目录设为项目根目录，或显式配置 `ENGRAM_HOME` 和 `ENGRAM_ENV_FILE`。这个服务提供主动调用的工具，与上面的远端钩子工具用途不同。
+将客户端的 stdio 启动命令设为虚拟环境中 Python 的绝对路径，参数为 `mcp_server.py` 的绝对路径，工作目录设为 Lumen 安装目录。
 
 | 工具 | 用途 |
-|---|---|
-| `engram_route`、`engram_stats` | 查看路由判断、库内统计 |
-| `engram_recall`、`engram_expand`、`engram_think` | 找记忆、展开原文和证据、深入查找 |
-| `engram_wm` | 更新当前目标、在办事项和话题 |
-| `engram_pin`、`engram_stance` | 钉住重要记忆，或记录助手的认同、否认和悬置 |
-| `engram_remember` | 开启 `SELF_REMEMBER` 后可用，写入助手自己的待核记忆 |
+| --- | --- |
+| `engram_stats`、`engram_route` | 查看库内统计和路由判断 |
+| `engram_recall`、`engram_think` | 直接查找或深入检索 |
+| `engram_expand` | 根据记忆编号展开全文 |
+| `engram_wm` | 维护目标、任务进度和话题 |
+| `engram_pin`、`engram_stance` | 置顶，或记录认同、否认与悬置 |
+| `engram_remember` | 经授权后写入助手自己的待核记忆 |
 
-例如“正在等设计稿验收”适合放在工作记忆里，验收后更新进度。“这个项目约定青色表示待验收”适合作为有出处的长期记录。开新窗口需要继续昨天的任务时，还可以在接入时指定 `--handoff` 或 `--nightly-subject user`。前者需要交接笔记，后者读取已发布的夜间快照，缺少输入时不会自行生成。
+## 日常设置
 
-## 功能设置
+Windows 双击 [功能设置.cmd](功能设置.cmd)，也可以在虚拟环境中运行 `python settings_panel.py`。先在「客户端与模型」选择 Codex 或 DSH，再按需打开日常功能。
 
-Windows 双击 [功能设置.cmd](功能设置.cmd)，也可运行 python settings_panel.py。日常设置只保留四项。
+| 开关 | 新安装默认 | 控制范围 |
+| --- | --- | --- |
+| 自动采集 | 关 | 保存所选客户端的新对话，并在本地提取明确偏好与决定 |
+| 自动召回 | 开 | 在已接入的客户端按需检索，控制原生窗口的近期背景与交接摘录 |
+| Dreaming | 关 | 采集后调用模型整理近期记忆 |
+| 助手主动写入 | 关 | 向本地 MCP 开放 `engram_remember` |
 
-| 项目 | 作用 | 新安装默认 |
-|---|---|---|
-| 自动采集 | 保存所选客户端的新对话并在本地提取候选 | 关 |
-| 自动召回 | 新窗口读取近期摘要或交接摘录，后续消息按需查库 | 开 |
-| Dreaming | 后台整理本客户端近期用户原话，用于跨窗口延续近况 | 关 |
-| 助手主动写入 | 允许本地 MCP 助手写入待核记忆，远程服务独立授权 | 关 |
+- **暂停召回**可以直接运行 `python recall_switch.py off`，恢复用 `python recall_switch.py on`。它与面板共用同一份状态，不影响自动采集、手动查询和已单独注册的文件交接。
+- **停止后台整理**请关闭 Dreaming。关闭自动召回不会停止已启用的采集和整理。
+- **限制写入权限**时要单独检查 MCP 的工具列表。关闭助手主动写入后，工作记忆、置顶和表态工具仍可修改数据。远程服务需独立授权。
+- **隔离不同助手**请为每个助手准备独立安装目录与数据库。切换客户端只会改变采集来源，已有长期记忆仍在同一份库中。
 
-**关闭召回不会停止采集或后台整理。** [召回开关.cmd](召回开关.cmd) 与日常设置共用本安装的 .lumen-hooks/recall.disabled。命令行可用 python recall_switch.py status、on 或 off。关闭后不撤销已发给模型的上下文，手动查询及显式注册的文件交接和夜间快照仍独立运行。
+## 历史导入
 
-### 客户端与模型
+先根据数据结构选择入口。聊天保留双方的发言顺序和原话，整理后的笔记则直接作为外部来源的候选记忆。
 
-先选 Codex 或 DSH。每份安装只采集一个客户端，切换客户端不会更换数据库。不同助手应使用独立安装目录。配置项为 ENGRAM_CLIENT、ENGRAM_AUTO_COLLECT、ENGRAM_DREAMING 和 ENGRAM_SELF_REMEMBER，进程环境变量优先。保存时会移除旧版算法开关，保留密钥、注释和其他配置。已有单一采集器的旧配置会自动识别，两种同时开启时需要重新选定。
+| 输入格式 | `--source` | 导入方式 |
+| --- | --- | --- |
+| ChatGPT 导出 ZIP 或会话 JSON | `chatgpt` | 沿当前会话分支取文本，过滤隐藏消息和工具内容 |
+| Claude 会话导出 | `claude` | 读取 `chat_messages` 并区分说话人 |
+| 逐行 JSON 聊天 | `jsonl` | 读取 `role` 和 `content`，有助手发言时通过 `--assistant-actor` 指定身份 |
+| Markdown 笔记 | `md` | 按列表项和段落提取候选，支持 `--bank` 标注来源 |
+| mem0 导出 | `mem0` | 保留二手来源，限制置信度 |
 
-日常对话先在本地匹配，问题没有可靠命中才尝试向量检索。历史追问可调用精排。设置页显示配置状态，不联网验证。向量服务读取环境变量或项目下 .env.jev 的 CF_ACCOUNT_ID 与 CF_API_TOKEN。模型服务在 .env 中配置。REWRITE_MODEL 用于深度改写，RERANK_FLASH_MODEL 优先用于精排，TIMELINE_MODEL 用于切片蒸馏的新旧比对，TIMELINE_CONFIRM_MODEL 只对初判命中的冲突复核。冲突只做可撤销的过时标记，保留旧记录。
+**用 Markdown 保存的聊天记录需要先按说话人和轮次转换。** 直接使用 `md` 会把段落当成笔记，破坏对话归属。
 
-Dreaming 独立使用 .lumen-hooks/deepseek.env 的 DIGEST_API_KEY。开启会把最近 14 天内未处理的用户原话和上次摘要发给 DeepSeek Flash，按量计费。每天每库最多尝试一次。范围、失败重试和停用方法见[接入指南](integrations/HOOKS.md#dreaming-与分级召回)。
+### 从原话到长期记忆
 
-### 维护工具
+1. **预览。** `python import_records.py --help` 查看参数。指定来源和文件，先加 `--dry-run` 检查解析量、角色和时间范围。用 `--limit`、`--since`、`--until` 或 `--user-only` 控制范围。
+2. **导入。** 确认后去掉 `--dry-run`。建议首次使用 `--db` 和 `--archive-dir` 指定独立试验库与归档目录。聊天先写入证据，此时事实数量可以为零。只想存档时使用 `--archive-only`，记录将跳过切片蒸馏。
+3. **查看计划。** 运行 `python -m extract.distill_slice --plan`。如果导入时指定了试验库，后续蒸馏命令必须带上同一个 `--db`。默认等待会话安静 3 小时，较早的历史消息可能立即到期。
+4. **蒸馏。** 配置抽取模型并确认待处理范围后，运行 `python -m extract.distill_slice --apply`。这一步会向模型发送待处理片段并产生费用。用 `python -m extract.distill_slice --audit` 查看积压、退避和失败记录。
 
-旧版巩固和直接灌入日摘要的命令已停用。定时采集统一先存原话，再按切片蒸馏。夜间归纳需指定 CLUSTER_MODEL 并单独调度。拆分仅在数据库副本上预览，例如 python maintenance/split_atomic.py --offline-copy --db trial.db --show。不要将正式数据库传给拆分脚本。设置面板不会安装定时任务。
+`--limit` 只限制本次导入读取的数量，重复运行会重新检查同一批。它不限制蒸馏时处理的已有积压。导入前请核对目标库，导入后避免强制重置蒸馏基线，否则可能跳过已导入的记录。
 
-## 整理和撤回
+具体格式、去重和归档规则见[导入指南](importers/IMPORT.md)。
 
-### 先判断是哪一类问题
+## 模型与数据边界
 
-| 看到的情况 | 建议处理 |
-|---|---|
-| 一条记忆从一开始就不准确 | 用 `--why` 回到证据，核对说话人和上下文。确认有误后收起候选 |
-| 过去确实如此，后来发生变化 | 保留旧证据，记录新说法和时间。让新旧比对标注可能过时的条目 |
-| 内容正确但不想每轮看见 | 检查重复注入、不同客户端是否重复注册，或暂停自动召回 |
-| 事情已经做完 | 更新工作记忆中的任务状态，避免把完结的任务继续当作当前目标 |
+**数据库在本机。哪些内容会离开本机，取决于接入的客户端和启用的模型服务。** 自动注入的记忆会随对话进入当前客户端的模型上下文。即便所有检索都在本地完成，也要考虑客户端如何处理收到的内容。
 
-### 备份和人工检查
+| 功能 | 可能发送的内容 | 配置位置 |
+| --- | --- | --- |
+| Dreaming | 近期用户原话与上次摘要 | `.lumen-hooks/deepseek.env` 中的 `DIGEST_API_KEY`，固定调用 DeepSeek 官方 `deepseek-flash` |
+| 历史聊天蒸馏 | 待处理消息片段 | `.env` 中的 `EXTRACT_MODEL` |
+| 新旧比对、冲突复核 | 新候选和相关旧记录 | `TIMELINE_MODEL`、`TIMELINE_CONFIRM_MODEL` |
+| 深度查询改写、模型精排 | 当前查询、部分近期对话或候选记忆 | `REWRITE_MODEL`、`RERANK_MODEL`、`RERANK_FLASH_MODEL` |
+| 向量检索 | 建索引的文本或查询词 | 环境变量或 `.env.jev` 中的 `CF_ACCOUNT_ID`、`CF_API_TOKEN` |
+| 夜间归纳、交接笔记生成 | 相近记忆或选取的会话片段 | `CLUSTER_MODEL`、`HANDOFF_MODEL`，单独运行 |
 
-先暂停并发写入任务。在项目根目录备份默认库，以下命令会在 `backups/` 下创建一个带时间戳的 SQLite 快照。原始导出、归档、配置和交接文件需另外保存。
+常规模型配置参考 [.env.example](.env.example)。在本机 `.env` 中填写 `DIGEST_BASE_URL`、`DIGEST_API_KEY` 和所需用途的模型名。主路由使用完整的 Chat Completions 地址。通用模型 `DIGEST_MODEL` 可能被多个用途继承，配置 `FALLBACK_*` 后部分失败请求可能转到备用服务商。设置面板只检查配置，不验证接口权限、网络或余额。
+
+身份标签与别名见 [persona.env.example](persona.env.example)。已使用的库应保持说话人标签一致。不要公开 `.env`、`persona.env`、`.lumen-hooks/`、数据库、原始导出、归档、备份或日志。凭据过滤无法识别所有个人信息。
+
+## 维护与恢复
+
+**先核对出处。** 在项目根目录运行 `python recall.py "关键词" --why`，查看命中条目、来源位置和关联原话。`python recall.py --pinned` 列出置顶项。命令行默认查询当前安装的 `engram.db`。
+
+**再判断应该改什么。** 抽错了就核对原话和说话人，收起错误候选。情况发生变化时保留旧证据，补上带时间的新说法。任务完成后更新工作记忆。仅仅不想在对话中看到某段内容时，可以先暂停自动召回。
+
+### 备份与人工整理
+
+批量操作前用 SQLite 的备份接口创建一致副本。以下命令只备份主库并检查副本完整性。配置、原始归档和近期摘要需另行保管。
 
 ```sh
 python -c "import sqlite3,datetime,pathlib; d=pathlib.Path('backups'); d.mkdir(exist_ok=True); p=d/datetime.datetime.now().strftime('engram-%Y%m%d-%H%M%S-%f.db'); s=sqlite3.connect('file:engram.db?mode=ro',uri=True); t=sqlite3.connect(p); s.backup(t); print(p,t.execute('PRAGMA integrity_check').fetchone()); t.close(); s.close()"
 ```
 
-检查输出中的 `ok`。想逐条浏览时，可以导出一份独立的 Obsidian 仓库。在事实正文旁勾选表示收起，缩进的钉住选项表示提升为已确认。先看收集脚本列出的变更，再决定是否写回。
+可以在 Obsidian 中批量审阅记忆，勾选需要收起或置顶的条目，再回到终端预览变更。
 
 ```sh
 python maintenance/obsidian_export.py --vault obsidian-vault
@@ -351,63 +213,49 @@ python maintenance/obsidian_collect.py --vault obsidian-vault
 python maintenance/trash.py list
 ```
 
-确认勾选无误后，给 `obsidian_collect.py` 命令追加 `--apply`。恢复前可用 `python maintenance/trash.py restore 批号` 预览，再追加 `--apply`。回收站按批次管理，默认保留期 15 天，过期后的恢复需额外处理。到期归档任务需要另行运行。**退出召回、从导出视图收起、彻底抹掉所有副本是三件事**。归档、日志、旧备份和外部同步目录仍可能含原文。
+核对预览后，给 `obsidian_collect.py` 追加 `--apply` 才会写入。回收站按批次管理，默认保留期 15 天。使用 `python maintenance/trash.py restore 批号` 预览恢复，确认后追加 `--apply`。收起一条记忆不会清除原始证据、历史导出、日志或备份。
 
-### 让采集与维护定期运行
+### 可选后台任务
 
-仓库提供脚本，不会在克隆或保存设置时自动创建计划任务。先对一份测试会话运行 `python -m extract.collect --dry-run` 核对来源。采集器面向支持的会话 JSONL 格式，普通的 `role/content` 文件请走导入器。配置 `ENGRAM_TRANSCRIPT_DIR` 时尽量只指向要采集的目录。
+[定期采集](hourly-ingest.sh)、[夜间补采与审计](auto-ingest.sh) 和 [聚类归纳](maintenance/nightly-cluster.sh) 需要另行调度。这些脚本依赖 Linux 工具。安装项目或保存设置不会创建计划任务。处理旧事实的[拆分工具](maintenance/split_atomic.py)只应在独立数据库副本上运行。
 
-| 脚本 | 主要工作 | 部署时检查 |
-|---|---|---|
-| [hourly-ingest.sh](hourly-ingest.sh) | 近期采集、按配置蒸馏、补派生数据 | 可每 30 分钟运行一次，先核对基线和模型路由 |
-| [auto-ingest.sh](auto-ingest.sh) | 夜间补采、重试、审计 | 检查日志中是否有积压或死信 |
-| [nightly-cluster.sh](maintenance/nightly-cluster.sh) | 补向量、归纳相近事实、可选发布快照 | 核对模型、调用上限和快照主体 |
-| [rotate_logs.sh](maintenance/rotate_logs.sh) | 轮转日志 | 确认日志位置、保留范围与文件权限 |
+## 验证与排查
 
-这些 Bash 脚本使用 Linux 工具，包括 `flock`、`timeout` 和 GNU 日期参数。原生 Windows 可用任务计划程序调度相应 Python 命令，或在独立的 Linux 环境部署脚本。注意工作目录、解释器和任务账户。手动导入和维护时也要避免多个任务同时写同一库。
+| 现象 | 先看哪里 |
+| --- | --- |
+| 导入成功，检索为空 | 区分证据数和事实数，检查目标库、`--archive-only`、`--plan` 和 `--audit` |
+| 手动能查到，聊天里没出现 | 核对 `python recall_switch.py status`、项目路径和钩子信任状态。启用 `--trace` 后查看 `.lumen-hooks/adapter.log` |
+| 新窗口没有延续上一段对话 | 确认客户端、工作目录和身份一致。检查日志中是否有 `session complete`，以及近期记录是否仍在有效期内 |
+| Dreaming 没有更新 | 检查采集、独立密钥、当日调用次数和新增用户原话。`dream-empty` 表示没有适合整理的增量，`dream-deferred` 表示本轮未启动新的整理 |
+| 记忆重复出现 | 检查用户级、项目级和插件入口是否重复注册 |
+| 发现层提示缺少 `cards_fts` | 在对应库所在的安装目录运行 `python cards.py --build` |
 
-## 排查问题
+适配器日志中的 `emitted` 表示输出了多少段上下文。它只能证明钩子生成了内容，无法证明客户端最终采用了这些内容。
 
-| 现象 | 先检查 | 如何判断 |
-|---|---|---|
-| 导入几百条却没有可召回的记忆 | `--stats`、目标库、`--archive-only`、蒸馏计划 | 证据增加且事实为空，先看是否已到处理时间和是否配了抽取模型 |
-| 模型调用成功，仍然没有新记忆 | 运行报告中的重复、近重复、过滤和失败数量 | 模型可能返回零条，或引文不完整、编号错误、角色不匹配 |
-| `no such table: cards_fts` | 是否已建立卡片索引 | 在项目根目录执行 `python cards.py --build` 后再试 |
-| 手动能查到，聊天里没有 | `recall_switch.py status`、工作目录、客户端信任状态、两份日志 | 分清没有触发、触发后跳过、已输出但客户端未接收 |
-| 钩子重复输出 | 项目级、用户级和插件配置 | 同一客户端只保留一个逐条召回入口 |
-| 配置写了没变化 | 环境变量覆盖、`ENGRAM_ENV_FILE`、进程工作目录 | 服务和终端可能使用不同文件或环境变量 |
-| 深度检索异常 | 模型权限和接口协议 | 检查精排和改写模型是否配置，查看本地命中和超时日志 |
-| 看到其他助手说过的话被当成用户事实 | `--why`、原始角色、`persona.env` 和导入类型 | 先排除角色映射、转贴内容及把聊天误当笔记导入的情况 |
-| 服务报错或意外产生费用 | 模型路由、后台任务、备用服务、`llm_usage` | 本地计数只覆盖记录成功的调用，实际账单以服务商为准 |
+### 测试与评测
 
-定位代码时，从 [导入入口](import_records.py) 和 [存储层](store/store.py) 看数据流向，从 [选句校验](extract/from_evidence.py) 和 [价值筛选](value_gate.py) 看记忆为何保留或被拒，从 [召回钩子](hooks_engram_recall.py)、[检索器](retrieve.py) 和 [新版召回流程](recall_flow.py) 看排序和最后输出。
-
-## 测试与评测
-
-在干净的项目副本运行。第一组检查导入选句和设置保存，第二组检查客户端适配、开关和夜间快照。完整测试还涉及 Bash、Node.js 和平台相关的文件行为。
+在干净副本中运行核心回归测试。客户端集成测试的部分用例还需要 Node.js 和 `zstandard`。
 
 ```sh
-python -m unittest tests.test_import_distill tests.test_settings_panel -v
-python -m unittest tests.test_client_hooks tests.test_nightly_memory -v
-python -m unittest discover -s tests -t .
+python -m unittest tests.test_settings_panel tests.test_dreaming tests.test_import_distill tests.test_hook_context_router
+python -m unittest tests.test_session_sync tests.test_client_hooks
 ```
 
-单元测试能核对程序行为，不能证明真实模型每次都会选中正确的句子。部署后应再用一小批获得授权的样本，分别验收原话、候选、召回结果和客户端实际收到的内容。
+[LongMemEval 评测指南](eval/longmemeval/README.md) 记录了检索模式、运行方式与输出字段。历史对照使用 30 道知识更新题，直接将英文用户消息写成候选，绕过中文抽取流程。各轮向量配置与判分条件有变化，原始结果未随仓库发布。这些记录适合研究特定检索路径，无法据此推断长期真实对话中的记忆准确率。
 
-### 历史检索评测
+<details>
+<summary>历史对照成绩与适用范围</summary>
 
-仓库曾在 LongMemEval 的 `knowledge-update` 子集上做过 30 题对照。每题单独建库，英文用户消息直接升为候选，取前 10 条交给答题模型。这个过程绕过了中文抽取和晋升规则，因此不能拿分数评价本版的导入选句质量。
-
-| 历史记录 | 旧路径 | 新路径 | BM25 |
-|---|---:|---:|---:|
+| 运行条件 | 当时的原检索路径 | 当时的实验路径 | BM25 |
+| --- | ---: | ---: | ---: |
 | 2026 年 10 月，三次运行 | 24–25 / 30 | 未测 | 26–28 / 30 |
-| 2026 年 11 月，第 1 轮，无向量 | 21 / 30 | 25 / 30 | 25 / 30 |
-| 2026 年 11 月，第 3 轮，有向量并调整判分处理 | 27 / 30 | 24 / 30 | 26 / 30 |
+| 2026 年 11 月，第一轮，关闭向量 | 21 / 30 | 25 / 30 | 25 / 30 |
+| 2026 年 11 月，第三轮，开启向量并调整判分 | 27 / 30 | 24 / 30 | 26 / 30 |
 
-后续两轮只复测新路径，分别为 25 / 30 和 24 / 30。样本量小，轮次之间的条件也有变化，现有记录不足以证明某条路径稳定领先。历史原始结果未随仓库发布。复跑参数和结果字段见 [LongMemEval 说明](eval/longmemeval/README.md)。
+后续单独复测实验路径，成绩为 25 / 30 和 24 / 30。表中数据属于当时的实现，未覆盖当前分级召回和 Dreaming。
 
-## 分享与许可
+</details>
 
-公开问题或提交改动前先看 `git status --short` 和 `git diff --cached`。请用虚构会话复现，保留必要的错误码和版本号。真实聊天导出、带临时签名的图片地址、密钥、数据库、交接笔记、Obsidian 导出和日志都应留在本地。尤其留意未被忽略的 ZIP、JSON、Markdown 和项目钩子配置。
+## 许可
 
-代码按 [MIT License](LICENSE) 发布。
+[MIT License](LICENSE)
